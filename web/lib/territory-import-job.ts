@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   type ImportedTerritoryInput,
   OvertureImportError,
@@ -8,6 +9,7 @@ import {
   runOvertureImport,
 } from './overture-import.ts';
 import { openSqliteDatabase } from './sqlite-persistence.ts';
+import { territoryDraftFromWorkspace } from './territory-client.ts';
 import { parseTerritoryDraft, type TerritoryDraftInput } from './territory-draft.ts';
 import { needsTerritoryImport } from './territory-import.ts';
 import {
@@ -42,6 +44,8 @@ const failureMessages: Record<ImportFailureCode, string> = {
 };
 
 const ACTIVE_IMPORT_CONFLICT = 'Another street data refresh is already running';
+const STALE_REGION_CONFLICT =
+  'The saved region changed after this page loaded it. Reload Region Setup before saving.';
 
 export type TerritoryImportStage =
   | 'queued'
@@ -61,6 +65,12 @@ export type TerritoryImportJob = {
   error: string | null;
   createdAt: string;
   updatedAt: string;
+};
+
+/** The saved region a page was editing. A save based on any other region is refused. */
+export type TerritorySaveBase = {
+  settings: TerritoryDraftInput;
+  importCompletedAt: string | null;
 };
 
 export type TerritorySaveResult =
@@ -100,7 +110,8 @@ type LifecycleOptions = {
 };
 
 type TerritoryImportLifecycle = Readonly<{
-  save: (draft: TerritoryDraftInput) => TerritorySaveResult;
+  /** `base` is untrusted request data; it is only ever compared with the saved region. */
+  save: (draft: TerritoryDraftInput, base?: unknown) => TerritorySaveResult;
   observe: () => TerritoryImportSnapshot;
 }>;
 
@@ -451,10 +462,21 @@ export function createTerritoryImportLifecycle(
     return claimed;
   }
 
-  function save(draft: TerritoryDraftInput): TerritorySaveResult {
+  function save(draft: TerritoryDraftInput, base?: unknown): TerritorySaveResult {
     const scope = requireWorkspaceScope();
     const normalizedDraft = parseTerritoryDraft(draft);
     const workspace = getTerritoryWorkspace(filename);
+    // Everything from this read to the write is synchronous, so no other request in this process
+    // can change the region in between.
+    if (base !== undefined) {
+      const current: TerritorySaveBase = {
+        settings: territoryDraftFromWorkspace(workspace),
+        importCompletedAt: workspace.import.completedAt,
+      };
+      if (!isDeepStrictEqual(base, current)) {
+        return { kind: 'conflict', error: STALE_REGION_CONFLICT };
+      }
+    }
     if (!needsTerritoryImport(workspace.import, normalizedDraft)) {
       try {
         return {

@@ -16,7 +16,11 @@ import {
 import { applyMvpCapabilities } from './product-capabilities.ts';
 import { territoryDraftFromWorkspace } from './territory-client.ts';
 import type { TerritoryDraftInput } from './territory-draft.ts';
-import { createTerritoryImportLifecycle, type TerritoryImportJob } from './territory-import-job.ts';
+import {
+  createTerritoryImportLifecycle,
+  type TerritoryImportJob,
+  type TerritorySaveBase,
+} from './territory-import-job.ts';
 import { getTerritoryWorkspace } from './territory-persistence.ts';
 import { runInWorkspace, type WorkspaceScope } from './workspace-scope.ts';
 
@@ -242,6 +246,55 @@ test('an active import blocks a contained save and remains the only commit', asy
     assert.deepEqual(completed.workspace?.center, importA.center);
     assert.equal(completed.workspace?.originAddress, importA.originAddress);
     assert.notEqual(completed.workspace?.originAddress, containedB.originAddress);
+  });
+});
+
+test('a save based on a region that has since changed is refused', async () => {
+  await withDatabase(async (filename) => {
+    let completedAt = '2026-08-03T12:00:00.000Z';
+    const lifecycle = createTerritoryImportLifecycle({
+      filename,
+      runImport: async (center, radiusMiles) =>
+        importedTerritory({ center, radiusMiles }, { completedAt }),
+    });
+    const loaded = () => {
+      const workspace = getTerritoryWorkspace(filename);
+      const settings = territoryDraftFromWorkspace(workspace);
+      const base: TerritorySaveBase = {
+        settings,
+        importCompletedAt: workspace.import.completedAt,
+      };
+      return { draft: structuredClone(settings), base: JSON.parse(JSON.stringify(base)) };
+    };
+    const refused = (page: ReturnType<typeof loaded>) => {
+      const before = getTerritoryWorkspace(filename);
+      assert.equal(lifecycle.save(page.draft, page.base).kind, 'conflict');
+      assert.deepEqual(getTerritoryWorkspace(filename), before);
+    };
+    lifecycle.save(importDraft(filename));
+    await waitForStatus(lifecycle, 'succeeded');
+
+    const beforeImport = loaded();
+    const wider = loaded();
+    wider.draft.center = [wider.draft.center[0] + 0.01, wider.draft.center[1]];
+    completedAt = '2026-08-04T12:00:00.000Z';
+    assert.equal(lifecycle.save(wider.draft, wider.base).kind, 'importing');
+    await waitForStatus(lifecycle, 'succeeded');
+    beforeImport.draft.excludedSegmentIds = [getTerritoryWorkspace(filename).segments[0].id];
+    refused(beforeImport);
+
+    const otherTab = loaded();
+    const first = loaded();
+    first.draft.boundaryShape = first.draft.boundaryShape === 'circle' ? 'square' : 'circle';
+    assert.equal(lifecycle.save(first.draft, first.base).kind, 'saved');
+    otherTab.draft.radiusMiles -= 0.1;
+    refused(otherTab);
+
+    const current = loaded();
+    assert.equal(lifecycle.save(current.draft, current.base).kind, 'saved');
+    // The same settings on replaced street data are a different region.
+    current.base.importCompletedAt = '2026-08-03T12:00:00.000Z';
+    refused(current);
   });
 });
 

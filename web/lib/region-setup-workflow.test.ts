@@ -823,6 +823,7 @@ async function observedWorkflow(
     saveTerritory?: RegionSetupTransport['saveTerritory'];
     resolveAddress?: RegionSetupTransport['resolveAddress'];
     reload?: () => void;
+    loadTerritory?: RegionSetupTransport['loadTerritory'];
   } = {},
 ) {
   const scheduler = manualScheduler();
@@ -830,7 +831,7 @@ async function observedWorkflow(
   const workflow = createRegionSetupWorkflow({
     initialSetup: overrides.initialSetup ?? false,
     transport: {
-      loadTerritory: async () => json(workspace),
+      loadTerritory: overrides.loadTerritory ?? (async () => json(workspace)),
       saveTerritory: overrides.saveTerritory ?? (async () => assert.fail('save is not expected')),
       observeImport: async () =>
         (observations.shift() ?? (() => assert.fail('observation is not expected')))(),
@@ -1201,5 +1202,174 @@ test('address lookup failures stay visible until the address changes', async () 
   });
   workflow.edit({ kind: 'address-candidate', candidate: null });
   assert.equal(ready().addressLookup.kind, 'idle');
+  stop();
+});
+
+const conflict = () => json({ error: 'Another street data refresh is already running' }, 409);
+
+/** Answers the first save with a conflict and records every attempt. */
+function conflictingSaves() {
+  const attempts: Array<{ draft: TerritoryDraftInput; base: unknown }> = [];
+  const saveTerritory: RegionSetupTransport['saveTerritory'] = async (draft, base) => {
+    attempts.push(structuredClone({ draft, base }));
+    return attempts.length === 1 ? conflict() : json(savedWorkspace(4));
+  };
+  return { attempts, saveTerritory };
+}
+
+/** Serves the region this page loads first, then the one someone else saved. */
+function changedRegion(changed: TerritoryWorkspace): RegionSetupTransport['loadTerritory'] {
+  let loads = 0;
+  return async () => json(loads++ === 0 ? workspace : changed);
+}
+
+const excludeFirst = {
+  kind: 'segments',
+  ids: ['segment-one'],
+  disposition: 'exclude',
+} as const;
+
+test('a save refused during another import joins it and never resends the old region', async () => {
+  const { attempts, saveTerritory } = conflictingSaves();
+  const { workflow, ready, poll, stop } = await observedWorkflow(
+    [
+      noJob,
+      jobWith('running', 'matching'),
+      () => json({ job: importJob('succeeded', 'saving'), workspace: savedWorkspace(4) }),
+    ],
+    { saveTerritory },
+  );
+  workflow.edit(excludeFirst);
+  await workflow.save('stay');
+  assert.equal(ready().operation.kind, 'importing');
+  assert.equal(ready().mutationLocked, true);
+  await workflow.recover();
+  await workflow.save('stay');
+  assert.equal(attempts.length, 1);
+
+  await poll();
+  const view = ready();
+  assert.equal(view.accepted.radiusMiles, 4);
+  assert.equal(view.draft.radiusMiles, 4);
+  assert.deepEqual(view.draft.excludedSegmentIds, ['segment-one']);
+  assert.equal(view.operation.kind, 'failed');
+  assert.match(view.notice, /Your edits were kept.*save again/);
+
+  await workflow.save('stay');
+  assert.equal(attempts[1]?.draft.radiusMiles, 4);
+  assert.deepEqual(attempts[1]?.draft.excludedSegmentIds, ['segment-one']);
+  assert.equal(
+    (attempts[1].base as { importCompletedAt: string }).importCompletedAt,
+    savedWorkspace(4).import.completedAt,
+  );
+  stop();
+});
+
+test('a save refused after the region changed keeps its edits on the current region', async (t) => {
+  const contained = { ...structuredClone(workspace), radiusMiles: 2.5 };
+  const imported = savedWorkspace(4);
+  const cases: Array<[string, TerritoryWorkspace, Observation, boolean]> = [
+    [
+      'finished import',
+      imported,
+      () => json({ job: importJob('succeeded', 'saving'), workspace: imported }),
+      true,
+    ],
+    ['contained change', contained, noJob, false],
+    ['contained change after an old failure', contained, jobWith('failed', 'matching'), false],
+  ];
+  for (const [name, changed, observation, refreshMapData] of cases) {
+    await t.test(name, async () => {
+      const { attempts, saveTerritory } = conflictingSaves();
+      const { workflow, ready, acceptedEvents, stop } = await observedWorkflow(
+        [noJob, observation],
+        { saveTerritory, loadTerritory: changedRegion(changed) },
+      );
+      workflow.edit(excludeFirst);
+      await workflow.save('stay');
+      const view = ready();
+      assert.equal(attempts.length, 1);
+      assert.equal(view.accepted.radiusMiles, changed.radiusMiles);
+      assert.equal(view.draft.radiusMiles, changed.radiusMiles);
+      assert.deepEqual(view.draft.excludedSegmentIds, ['segment-one']);
+      assert.equal(view.operation.kind, 'failed');
+      assert.equal(view.mutationLocked, false);
+      assert.deepEqual(acceptedEvents, [{ refreshMapData, completedInitialSetup: false }]);
+      stop();
+    });
+  }
+});
+
+test('edits that no longer fit the changed region are removed with guidance', async () => {
+  const changed = savedWorkspace(4);
+  changed.segments[0].geometry.coordinates[1] = [-117.148, 33.502];
+  const { saveTerritory } = conflictingSaves();
+  const { workflow, ready, stop } = await observedWorkflow([noJob, noJob], {
+    saveTerritory,
+    loadTerritory: changedRegion(changed),
+  });
+  workflow.edit(excludeFirst);
+  workflow.edit({ kind: 'segments', ids: ['segment-two'], disposition: 'activate' });
+  workflow.edit({ kind: 'radius', radiusMiles: 1 });
+  await workflow.save('stay');
+  const view = ready();
+  assert.deepEqual(view.draft.excludedSegmentIds, []);
+  assert.deepEqual(view.draft.activatedSegmentIds, ['segment-two']);
+  assert.equal(view.draft.radiusMiles, 4);
+  assert.equal(view.operation.kind, 'failed');
+  assert.match(view.notice, /no longer match it were removed/);
+  stop();
+});
+
+test('a refused save returns to its own draft when the other import fails', async (t) => {
+  await t.test('while this page was following it', async () => {
+    const { attempts, saveTerritory } = conflictingSaves();
+    const { workflow, ready, poll, stop } = await observedWorkflow(
+      [noJob, jobWith('running', 'matching'), jobWith('failed', 'matching')],
+      { saveTerritory },
+    );
+    workflow.edit({ kind: 'radius', radiusMiles: 1 });
+    await workflow.save('stay');
+    assert.equal(ready().draft.radiusMiles, 4);
+    await poll();
+    assert.equal(ready().operation.kind, 'failed');
+    assert.equal(ready().draft.radiusMiles, 1);
+    await workflow.save('stay');
+    assert.equal(attempts[1]?.draft.radiusMiles, 1);
+    stop();
+  });
+  await t.test('before this page could follow it', async () => {
+    const { saveTerritory } = conflictingSaves();
+    const { workflow, ready, acceptedEvents, stop } = await observedWorkflow(
+      [noJob, jobWith('failed', 'matching')],
+      { saveTerritory, initialSetup: true },
+    );
+    workflow.edit({ kind: 'radius', radiusMiles: 1 });
+    await workflow.save('stay');
+    assert.equal(ready().operation.kind, 'failed');
+    assert.equal(ready().setupRequired, true);
+    assert.equal(ready().draft.radiusMiles, 1);
+    assert.deepEqual(acceptedEvents, []);
+    stop();
+  });
+});
+
+test('a refused save keeps reconnecting without losing edits or saving again', async () => {
+  const { attempts, saveTerritory } = conflictingSaves();
+  const { workflow, ready, poll, stop } = await observedWorkflow(
+    [noJob, offline, offline, offline, noJob],
+    { saveTerritory, loadTerritory: changedRegion(savedWorkspace(4)) },
+  );
+  workflow.edit(excludeFirst);
+  await workflow.save('stay');
+  assert.equal(ready().operation.kind, 'saving');
+  await poll();
+  await poll();
+  assert.equal(ready().operation.kind, 'disconnected');
+  assert.deepEqual(ready().draft.excludedSegmentIds, ['segment-one']);
+  await workflow.recover();
+  assert.equal(attempts.length, 1);
+  assert.equal(ready().draft.radiusMiles, 4);
+  assert.deepEqual(ready().draft.excludedSegmentIds, ['segment-one']);
   stop();
 });

@@ -15,7 +15,11 @@ import {
 import { parseTerritoryDraft, type TerritoryDraftInput } from './territory-draft.ts';
 import type { BoundaryShape, Position } from './territory-geometry.ts';
 import { needsTerritoryImport } from './territory-import.ts';
-import type { TerritoryImportJob, TerritoryImportStage } from './territory-import-job.ts';
+import type {
+  TerritoryImportJob,
+  TerritoryImportStage,
+  TerritorySaveBase,
+} from './territory-import-job.ts';
 import type {
   ApartmentSiteConfigurationInput,
   ApartmentSiteMembershipInput,
@@ -112,7 +116,7 @@ export type RegionSetupView =
 
 export type RegionSetupTransport = {
   loadTerritory: () => Promise<Response>;
-  saveTerritory: (draft: TerritoryDraftInput) => Promise<Response>;
+  saveTerritory: (draft: TerritoryDraftInput, base: TerritorySaveBase) => Promise<Response>;
   observeImport: () => Promise<Response>;
   resolveAddress: (query: string) => Promise<Response>;
   saveApartmentConfiguration: (input: ApartmentSiteConfigurationInput) => Promise<Response>;
@@ -180,11 +184,11 @@ function browserTransport(): RegionSetupTransport {
   }
   return {
     loadTerritory: () => request('/api/territory'),
-    saveTerritory: (draft) =>
+    saveTerritory: (draft, base) =>
       request('/api/territory', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(draft),
+        body: JSON.stringify({ ...draft, base }),
       }),
     observeImport: () =>
       request('/api/territory/import', { signal: AbortSignal.timeout(OBSERVATION_TIMEOUT_MS) }),
@@ -452,33 +456,76 @@ function lastImportFrom(job: TerritoryImportJob): RegionSetupLastImport | null {
     : { startedAt: started.toISOString(), reason: importFailureMessage(job) };
 }
 
-/** Reapplies the edits made since `base` on top of `next`; without edits the result is `next`. */
+const REGION_CHANGED = 'The saved region changed before your edits were saved.';
+
+function sameBoundary(first: TerritoryDraftInput, second: TerritoryDraftInput): boolean {
+  return (
+    first.originAddress === second.originAddress &&
+    first.center[0] === second.center[0] &&
+    first.center[1] === second.center[1] &&
+    first.radiusMiles === second.radiusMiles &&
+    first.boundaryShape === second.boundaryShape
+  );
+}
+
+/** IDs that name exactly the same street section in both workspaces. */
+function unchangedSegmentIds(before: TerritoryWorkspace, after: TerritoryWorkspace): Set<string> {
+  const geometries = new Map(
+    before.segments.map(({ id, geometry }) => [id, JSON.stringify(geometry.coordinates)]),
+  );
+  return new Set(
+    after.segments
+      .filter(({ id, geometry }) => geometries.get(id) === JSON.stringify(geometry.coordinates))
+      .map(({ id }) => id),
+  );
+}
+
+/**
+ * Reapplies the edits made since `base` on top of `next`; without edits the result is `next`.
+ * `safeIds` limits street edits to sections known to be unchanged. `keepNextBoundary` stops a
+ * boundary edit from replacing or mixing with a boundary that someone else changed.
+ */
 function rebaseDraft(
   base: TerritoryDraftInput,
   edited: TerritoryDraftInput,
   next: TerritoryDraftInput,
-): TerritoryDraftInput {
+  limits: { safeIds?: ReadonlySet<string>; keepNextBoundary?: boolean } = {},
+): { draft: TerritoryDraftInput; dropped: boolean } {
+  let dropped = false;
+  function isSafe(id: string): boolean {
+    if (!limits.safeIds || limits.safeIds.has(id)) return true;
+    dropped = true;
+    return false;
+  }
   function rebaseIds(key: 'activatedSegmentIds' | 'excludedSegmentIds'): string[] {
-    const added = edited[key].filter((id) => !base[key].includes(id));
-    const removed = base[key].filter((id) => !edited[key].includes(id));
+    const [baseIds, editedIds, nextIds] = [base, edited, next].map((draft) => new Set(draft[key]));
+    const added = edited[key].filter((id) => !baseIds.has(id) && !nextIds.has(id) && isSafe(id));
+    const removed = base[key].filter((id) => !editedIds.has(id) && nextIds.has(id) && isSafe(id));
     if (added.length === 0 && removed.length === 0) return [...next[key]];
     return [...new Set([...next[key].filter((id) => !removed.includes(id)), ...added])].sort();
   }
+  let boundary = edited;
+  if (limits.keepNextBoundary && !sameBoundary(base, next)) {
+    dropped = !sameBoundary(edited, base) && !sameBoundary(edited, next);
+    boundary = next;
+  }
   const moved =
-    edited.originAddress !== base.originAddress ||
-    edited.center[0] !== base.center[0] ||
-    edited.center[1] !== base.center[1];
-  const location = moved ? edited : next;
-  return {
+    boundary.originAddress !== base.originAddress ||
+    boundary.center[0] !== base.center[0] ||
+    boundary.center[1] !== base.center[1];
+  const location = moved ? boundary : next;
+  const draft = {
     ...cloneDraft(next),
     originAddress: location.originAddress,
-    center: [...location.center],
-    radiusMiles: edited.radiusMiles !== base.radiusMiles ? edited.radiusMiles : next.radiusMiles,
+    center: [...location.center] as Position,
+    radiusMiles:
+      boundary.radiusMiles !== base.radiusMiles ? boundary.radiusMiles : next.radiusMiles,
     boundaryShape:
-      edited.boundaryShape !== base.boundaryShape ? edited.boundaryShape : next.boundaryShape,
+      boundary.boundaryShape !== base.boundaryShape ? boundary.boundaryShape : next.boundaryShape,
     activatedSegmentIds: rebaseIds('activatedSegmentIds'),
     excludedSegmentIds: rebaseIds('excludedSegmentIds'),
   };
+  return { draft, dropped };
 }
 
 export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetupWorkflow {
@@ -512,6 +559,9 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
   let retryDraft: TerritoryDraftInput | null = null;
   let retryAfter: 'stay' | 'leave' = 'stay';
   let leaveAfterImportSuccess = false;
+  // This page's whole draft after the server refused it because the region was changing or had
+  // changed. Set until that other change is loaded, so the draft is never simply sent again.
+  let conflictDraft: TerritoryDraftInput | null = null;
   let apartmentRetry: ApartmentSaveFailure | null = null;
   let addressRequest = 0;
 
@@ -593,7 +643,7 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
         refreshMapData: imported,
         completedInitialSetup,
       });
-      if (!started || activeGeneration !== generation) return;
+      if (!started || activeGeneration !== generation || state.operation.kind === 'failed') return;
       state.notice = imported ? 'Street data refreshed.' : 'Region changes saved.';
     } catch {
       if (!started || activeGeneration !== generation) return;
@@ -608,23 +658,30 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
     activeGeneration: number,
   ): Promise<void> {
     if (!started || activeGeneration !== generation) return;
-    const completedInitialSetup = state.setupRequired;
+    const conflicted = conflictDraft !== null;
+    const completedInitialSetup = state.setupRequired && (imported || !conflicted);
     const acceptedDraft = territoryDraftFromWorkspace(workspace);
-    if (imported && state.accepted && state.draft) {
-      const draft = rebaseDraft(
-        persistedJobDraft ?? territoryDraftFromWorkspace(state.accepted),
-        state.draft,
+    let editsDropped = false;
+    if ((imported || conflicted) && state.accepted && state.draft) {
+      const loadedDraft = territoryDraftFromWorkspace(state.accepted);
+      const rebased = rebaseDraft(
+        conflicted ? loadedDraft : (persistedJobDraft ?? loadedDraft),
+        conflictDraft ?? state.draft,
         acceptedDraft,
+        {
+          safeIds: unchangedSegmentIds(state.accepted, workspace),
+          keepNextBoundary: conflicted,
+        },
       );
-      const segmentIds = new Set(workspace.segments.map(({ id }) => id));
-      draft.activatedSegmentIds = draft.activatedSegmentIds.filter((id) => segmentIds.has(id));
-      draft.excludedSegmentIds = draft.excludedSegmentIds.filter((id) => segmentIds.has(id));
-      state.draft = draft;
+      state.draft = rebased.draft;
+      editsDropped = rebased.dropped;
     } else {
       state.draft = acceptedDraft;
     }
+    const editsKept = hasUnsavedTerritoryChanges(acceptedDraft, state.draft);
+    const reviewRequired = editsDropped || (conflicted && editsKept);
     state.accepted = workspace;
-    state.setupRequired = false;
+    if (completedInitialSetup) state.setupRequired = false;
     state.operation = imported
       ? {
           kind: 'completed',
@@ -638,6 +695,20 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
     retryDraft = null;
     trackedJobId = null;
     persistedJobDraft = null;
+    conflictDraft = null;
+    if (reviewRequired) {
+      retryDraft = cloneDraft(state.draft);
+      state.notice = editsDropped
+        ? `${REGION_CHANGED} Edits that no longer match it were removed. Review the map and make them again if they are still needed.`
+        : `${REGION_CHANGED} Your edits were kept. Review them on the updated map, then save again.`;
+      state.operation = {
+        kind: 'failed',
+        target: 'contained',
+        message: state.notice,
+        recovery: 'retry',
+        placement: placement(completedInitialSetup, imported ? 'import' : 'contained'),
+      };
+    }
     publish();
     if (discoveryPending) scheduleObservation(TRANSIENT_POLL_MS, activeGeneration);
     await notifyAccepted(imported, completedInitialSetup, activeGeneration);
@@ -675,6 +746,43 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
     publish();
   }
 
+  /** Loads the region that made a save stale and puts this page's safe edits on top of it. */
+  async function adoptChangedRegion(
+    activeGeneration: number,
+    superseded: () => boolean,
+  ): Promise<void> {
+    const response = await transport.loadTerritory();
+    const body = await responseBody(response);
+    if (superseded() || !state.accepted || !state.draft) return;
+    if (response.status === 401) {
+      disconnect('session');
+      return;
+    }
+    if (!response.ok || !isTerritoryWorkspacePayload(body)) {
+      throw new Error('Could not load the changed region');
+    }
+    observationFailures = 0;
+    const imported = body.import.completedAt !== state.accepted.import.completedAt;
+    if (
+      !imported &&
+      !hasUnsavedTerritoryChanges(
+        territoryDraftFromWorkspace(state.accepted),
+        territoryDraftFromWorkspace(body),
+      )
+    ) {
+      // The other import ended without replacing anything, so this draft is still current.
+      conflictDraft = null;
+      retryDraft = cloneDraft(state.draft);
+      setFailure(
+        'contained',
+        'Another street data refresh ended without changing the saved region. You can save again.',
+        'retry',
+      );
+      return;
+    }
+    await acceptWorkspace(body, imported, activeGeneration);
+  }
+
   async function observeImport(activeGeneration: number): Promise<void> {
     const activeObservation = ++observation;
     const superseded = () =>
@@ -693,8 +801,19 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
       const rawJob = Object.hasOwn(body, 'job') ? body.job : undefined;
       const job = rawJob === null ? null : parseImportJob(rawJob);
       if (rawJob !== null && !job) throw new Error('Invalid region import');
-      observationFailures = 0;
       discoveryPending = false;
+      const running = job?.status === 'queued' || job?.status === 'running';
+      if (conflictDraft && !trackedJobId && state.draft) {
+        // Editing stays available while disconnected, so take the latest draft.
+        conflictDraft = cloneDraft(state.draft);
+        if (!running) {
+          state.operation = { kind: 'saving', target: 'contained' };
+          publish();
+          await adoptChangedRegion(activeGeneration, superseded);
+          return;
+        }
+      }
+      observationFailures = 0;
       if (trackedJobId && job?.id !== trackedJobId) {
         setFailure('import', RECONNECT_FAILURE, 'reload');
         return;
@@ -724,7 +843,6 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
         return;
       }
 
-      const running = job.status === 'queued' || job.status === 'running';
       if (!trackedJobId) {
         // A church with a saved region may have saved again since this attempt ended, so an old
         // failure must not bring its settings back. During first setup nothing newer can exist.
@@ -738,7 +856,8 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
           territoryDraftFromWorkspace(state.accepted),
           state.draft,
           job.draft,
-        );
+          { keepNextBoundary: conflictDraft !== null },
+        ).draft;
         trackedJobId = job.id;
         persistedJobDraft = cloneDraft(job.draft);
       }
@@ -760,6 +879,9 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
         return;
       }
 
+      // Someone else's import failed, so the region this page was editing is still the saved one.
+      if (conflictDraft) state.draft = conflictDraft;
+      conflictDraft = null;
       retryDraft = cloneDraft(state.draft);
       // A reload restores a failed attempt only during first setup.
       if (!state.setupRequired) persistedJobDraft = null;
@@ -782,6 +904,7 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
     state.lastImport = null;
     trackedJobId = null;
     persistedJobDraft = null;
+    conflictDraft = null;
     discoveryPending = true;
     observationFailures = 0;
     publish();
@@ -823,6 +946,8 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
     observationFailures = 0;
     trackedJobId = null;
     persistedJobDraft = null;
+    conflictDraft = null;
+    leaveAfterImportSuccess = false;
     const target: ImportTarget = needsTerritoryImport(state.accepted.import, attemptedDraft)
       ? 'import'
       : 'contained';
@@ -834,7 +959,10 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
     publish();
 
     try {
-      const response = await transport.saveTerritory(attemptedDraft);
+      const response = await transport.saveTerritory(attemptedDraft, {
+        settings: territoryDraftFromWorkspace(state.accepted),
+        importCompletedAt: state.accepted.import.completedAt,
+      });
       const body = await responseBody(response);
       if (!started || activeGeneration !== generation) return;
       if (response.status === 202) {
@@ -854,6 +982,15 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
         publish();
         if (after === 'leave' && !state.setupRequired) options.onLeaveReady();
         scheduleObservation(ACTIVE_POLL_MS, activeGeneration);
+        return;
+      }
+      if (response.status === 409) {
+        // The saved region is changing or has changed. Load that change before offering a save.
+        conflictDraft = cloneDraft(attemptedDraft);
+        retryDraft = null;
+        state.notice = 'The saved region changed. Loading the current region…';
+        publish();
+        await observeImport(activeGeneration);
         return;
       }
       if (!response.ok) {
