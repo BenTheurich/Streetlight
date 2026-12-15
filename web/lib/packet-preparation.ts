@@ -56,6 +56,22 @@ function isProposals(value: unknown): value is ReviewedPacketGenerationResult {
   );
 }
 
+function withoutFinalPeriod(message: string): string {
+  return message.trim().replace(/\.+$/, '');
+}
+
+function responseError(body: unknown, fallback: string): Error {
+  const message =
+    body && typeof body === 'object' && 'error' in body && typeof body.error === 'string'
+      ? withoutFinalPeriod(body.error)
+      : '';
+  return new Error(message || fallback);
+}
+
+function connectionError(): never {
+  throw new Error('Could not reach Streetlight. Check your connection and try again');
+}
+
 function pdfFilename(response: Response): string {
   const disposition = response.headers.get('content-disposition') ?? '';
   return (
@@ -114,14 +130,16 @@ export function createPacketPreparation(options: PacketPreparationOptions) {
       typeof target === 'string' ? { scope: target } : { scope: 'batch', batchId: target.batchId },
     );
     try {
-      const response = await request(`/api/packets/pdf?${parameters}`);
-      if (!response.ok) {
-        const body = await response.json().catch(() => null);
-        throw new Error(
-          typeof body?.error === 'string' ? body.error : 'Could not download the packet PDF',
+      const response = await request(`/api/packets/pdf?${parameters}`).catch(connectionError);
+      // A proxy can answer 200 with an HTML page, which must not be saved as the PDF.
+      const isPdf = /^application\/pdf\b/i.test(response.headers.get('content-type') ?? '');
+      if (!response.ok || !isPdf) {
+        throw responseError(
+          await response.json().catch(() => null),
+          'Could not download the packet PDF',
         );
       }
-      savePdf(await response.blob(), pdfFilename(response));
+      savePdf(await response.blob().catch(connectionError), pdfFilename(response));
       // The browser does not report whether the file was saved, so describe only the request.
       const nextStep =
         target === 'newest'
@@ -177,17 +195,10 @@ export function createPacketPreparation(options: PacketPreparationOptions) {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ requests: packetRequests }),
-      });
-      const result: unknown = await response.json();
+      }).catch(connectionError);
+      const result: unknown = await response.json().catch(() => null);
       if (!response.ok || !isProposals(result)) {
-        throw new Error(
-          result &&
-            typeof result === 'object' &&
-            'error' in result &&
-            typeof result.error === 'string'
-            ? result.error
-            : 'Could not generate packet proposals',
-        );
+        throw responseError(result, 'Could not generate packet proposals');
       }
       publishResult(result);
       refreshNote = '';
@@ -200,9 +211,14 @@ export function createPacketPreparation(options: PacketPreparationOptions) {
         },
       });
     } catch (error) {
+      const preserved = snapshot.finalized
+        ? 'Your finalized batch is still saved.'
+        : snapshot.result
+          ? 'Your previous proposals are still ready to review.'
+          : 'Your packet sizes are still here.';
       update({
         feedback: {
-          detail: `${error instanceof Error ? error.message : 'Could not generate packet proposals'}. ${snapshot.result ? 'Your previous proposals are still ready to review.' : 'Your packet sizes are still here.'}`,
+          detail: `${error instanceof Error ? error.message : 'Could not generate packet proposals'}. ${preserved}`,
           headline: 'Packet proposals could not be generated',
           operation: 'generation',
           tone: 'error',
@@ -242,7 +258,7 @@ export function createPacketPreparation(options: PacketPreparationOptions) {
         feedback:
           outcome.status === 'rejected'
             ? {
-                detail: `${outcome.message}. Your reviewed proposals are still here.`,
+                detail: `${withoutFinalPeriod(outcome.message)}. Your reviewed proposals are still here.`,
                 headline: 'Packet batch was not finalized',
                 operation: 'finalization',
                 recovery: outcome.recovery,
