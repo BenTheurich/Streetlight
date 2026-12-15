@@ -2822,6 +2822,12 @@ button.coverage-road-row:not(:disabled):hover {
   line-height: 1.45;
 }
 
+/* Keep long batch names from widening the panel past its container. */
+.reconciliation-sidebar,
+.reconciliation-batch-picker {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .reconciliation-batch-picker + .reconciliation-active-section {
   margin-top: 1rem;
   padding-top: 0;
@@ -2931,7 +2937,6 @@ button.coverage-road-row:not(:disabled):hover {
 .reconciliation-disposition {
   font-size: 0.66rem;
   font-weight: 800;
-  white-space: nowrap;
 }
 
 .reconciliation-disposition.unreviewed,
