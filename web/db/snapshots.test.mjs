@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   appendFileSync,
+  copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -183,4 +186,56 @@ test('verification rejects altered snapshots, stray journals, and damaged manife
   // A damaged older manifest does not stop the next good snapshot.
   await createSnapshot(source, snapshots, { now: after(1) });
   await checkLatestSnapshot(snapshots, 26, { now: after(1) });
+});
+
+test('verification rejects a manifest that disagrees with its database', async (t) => {
+  const { source, snapshots } = fixture(t);
+  const { snapshot } = await createSnapshot(source, snapshots, { now: start });
+  const filename = `${snapshot}.json`;
+  const manifest = JSON.parse(readFileSync(filename, 'utf8'));
+  const { packets, ...missingCount } = manifest.counts;
+  for (const [edit, expected] of [
+    [{ counts: { ...manifest.counts, packets: packets + 1 } }, /table counts do not match/],
+    [{ counts: missingCount }, /table counts do not match/],
+    [{ churchIds: ['other-church'] }, /church IDs do not match/],
+    [{ churchIds: [] }, /church IDs do not match/],
+    [{ createdAt: after(20).toISOString() }, /name does not match its manifest time/],
+    [{ createdAt: '2026-01-01T00:00:00Z' }, /manifest is invalid/],
+  ]) {
+    writeFileSync(filename, JSON.stringify({ ...manifest, ...edit }));
+    await assert.rejects(verifySnapshot(snapshot), expected);
+    await assert.rejects(checkLatestSnapshot(snapshots, 26, { now: after(21) }), expected);
+  }
+  writeFileSync(filename, JSON.stringify(manifest));
+  await verifySnapshot(snapshot);
+});
+
+test('intact pairs can move, but a newer generated name cannot hide an old snapshot', async (t) => {
+  const { directory, source, snapshots } = fixture(t);
+  const { snapshot } = await createSnapshot(source, snapshots, { now: start });
+  const recovered = path.join(directory, 'recovered');
+  mkdirSync(recovered);
+  const copyPair = (name) => {
+    const destination = path.join(recovered, name);
+    copyFileSync(snapshot, destination);
+    copyFileSync(`${snapshot}.json`, `${destination}.json`);
+    return destination;
+  };
+
+  // A custom name can be verified, but does not count as a scheduled snapshot.
+  const custom = copyPair('before-move.db');
+  assert.equal((await verifySnapshot(custom)).createdAt, start.toISOString());
+  await assert.rejects(checkLatestSnapshot(recovered, 26, { now: start }), /No completed snapshot/);
+
+  const moved = copyPair(path.basename(snapshot));
+  await checkLatestSnapshot(recovered, 26, { now: after(1) });
+
+  const renamed = path.join(recovered, 'streetlight-20260102T000000000Z.db');
+  renameSync(moved, renamed);
+  renameSync(`${moved}.json`, `${renamed}.json`);
+  await assert.rejects(verifySnapshot(renamed), /name does not match its manifest time/);
+  await assert.rejects(
+    checkLatestSnapshot(recovered, 26, { now: after(25) }),
+    /name does not match its manifest time/,
+  );
 });

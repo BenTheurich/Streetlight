@@ -11,12 +11,19 @@ import {
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { copyDatabase, inspectDatabase } from './recovery.mjs';
 
 const CLOCK_TOLERANCE_MS = 5 * 60_000;
 const MANIFEST_NAME = /^streetlight-\d{8}T\d{9}Z\.db\.json$/;
 
 const manifestPath = (snapshotPath) => `${snapshotPath}.json`;
+const snapshotName = (createdAt) => `streetlight-${createdAt.replace(/[-:.]/g, '')}.db`;
+
+function isCanonicalTimestamp(value) {
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString() === value;
+}
 
 async function sha256(filename) {
   const hash = createHash('sha256');
@@ -45,13 +52,20 @@ function readManifest(snapshotPath) {
   }
   if (
     manifest?.format !== 1 ||
-    !Number.isFinite(Date.parse(manifest.createdAt)) ||
+    !isCanonicalTimestamp(manifest.createdAt) ||
     !/^[0-9a-f]{64}$/.test(manifest.sha256) ||
     !Array.isArray(manifest.churchIds) ||
     !Number.isInteger(manifest.counts?.schema_migrations) ||
     !Number.isInteger(manifest.counts?.coverage_events)
   ) {
     throw new Error(`Snapshot manifest is invalid: ${filename}`);
+  }
+  // A pair may move or take a custom name, but a generated name must state the manifest's time.
+  if (
+    MANIFEST_NAME.test(path.basename(filename)) &&
+    path.basename(snapshotPath) !== snapshotName(manifest.createdAt)
+  ) {
+    throw new Error(`Snapshot name does not match its manifest time: ${snapshotPath}`);
   }
   return manifest;
 }
@@ -109,7 +123,12 @@ export async function verifySnapshot(snapshotFilename) {
   const database = new DatabaseSync(snapshotPath, { readOnly: true });
   try {
     const counts = inspectDatabase(database);
-    churchIds(database);
+    if (!isDeepStrictEqual(counts, manifest.counts)) {
+      throw new Error(`Snapshot table counts do not match its manifest: ${snapshotPath}`);
+    }
+    if (!isDeepStrictEqual(churchIds(database), manifest.churchIds)) {
+      throw new Error(`Snapshot church IDs do not match its manifest: ${snapshotPath}`);
+    }
     return {
       snapshot: snapshotPath,
       createdAt: manifest.createdAt,
@@ -130,7 +149,7 @@ export async function createSnapshot(sourceFilename, directoryName, { now = new 
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const previous = latestReadableManifest(directory);
   const createdAt = now.toISOString();
-  const snapshotPath = path.join(directory, `streetlight-${createdAt.replace(/[-:.]/g, '')}.db`);
+  const snapshotPath = path.join(directory, snapshotName(createdAt));
   if (existsSync(manifestPath(snapshotPath))) {
     throw new Error(`Destination already exists: ${manifestPath(snapshotPath)}`);
   }
