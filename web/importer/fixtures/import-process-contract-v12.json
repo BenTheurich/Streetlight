@@ -170,6 +170,7 @@
   },
   "radiusMiles": 1,
   "release": "2026-10-21.0",
+  "schemaVersion": "2.0.0",
   "segments": [
     {
       "activationKind": "automatic",

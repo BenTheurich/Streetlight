@@ -80,22 +80,26 @@ test('shape changes, segment edits, and radius reductions reuse a current footpr
   );
 });
 
-test('a different pinned Overture release requires an import', () => {
-  assert.equal(
-    needsTerritoryImport(
-      {
-        kind: 'overture',
-        release: '2026-08-19.0',
-        center: draft.center,
-        radiusMiles: 2,
-        completedAt: '2026-07-27T12:00:00.000Z',
-        normalizerVersion: 12,
-        quality,
-      },
-      draft,
-    ),
-    true,
-  );
+test('valid saved releases since August are reused and unknown releases require an import', () => {
+  const imported = {
+    kind: 'overture' as const,
+    center: draft.center,
+    radiusMiles: 2,
+    completedAt: '2026-07-27T12:00:00.000Z',
+    normalizerVersion: 12,
+    quality,
+  };
+  for (const release of ['2026-08-19.0', '2026-09-23.1', '2026-10-21.0', '2027-01-20.0']) {
+    assert.equal(needsTerritoryImport({ ...imported, release }, draft), false, release);
+    assert.equal(needsTerritoryImport({ ...imported, release, radiusMiles: 0.5 }, draft), true);
+    assert.equal(
+      needsTerritoryImport({ ...imported, release, normalizerVersion: 11 }, draft),
+      true,
+    );
+  }
+  for (const release of [null, '', 'unknown', '2026-06-17.0', '2026-08-18.9', '2026-09-31.0']) {
+    assert.equal(needsTerritoryImport({ ...imported, release }, draft), true, String(release));
+  }
 });
 
 test('shifted drafts reuse only containing imported footprints', () => {

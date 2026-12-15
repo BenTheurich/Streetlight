@@ -1,6 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   type ImportedTerritoryInput,
+  OvertureImportError,
+  type OvertureImportErrorCode,
+  type OvertureImportSource,
   type OvertureImportStage,
   runOvertureImport,
 } from './overture-import.ts';
@@ -18,8 +21,26 @@ import { requireWorkspaceScope, runInWorkspace, type WorkspaceScope } from './wo
 
 const HEARTBEAT_INTERVAL_MS = 10_000;
 const STALE_AFTER_MS = 60_000;
-const SAFE_FAILURE =
-  'Street data preparation failed. Your previous saved territory is still active.';
+const GENERIC_FAILURE =
+  'Street data preparation failed. Try again, and contact support if it keeps failing.';
+
+type ImportFailureCode = OvertureImportErrorCode | 'identity_conflict' | 'save_failed';
+
+const failureMessages: Record<ImportFailureCode, string> = {
+  transient: 'Street data could not be downloaded. Try again in a few minutes.',
+  unavailable:
+    'Street data is not available right now. Try again later, and contact support if this continues.',
+  incompatible:
+    'The available street data does not work with this version of Streetlight. Contact support.',
+  timeout: 'Street data preparation took too long. Try again, or use a smaller region.',
+  identity_conflict:
+    'Streets linked to your packets changed in the new street data. Your saved work is unchanged. Contact support for help updating this region.',
+  start_failed: GENERIC_FAILURE,
+  invalid_output: GENERIC_FAILURE,
+  save_failed: GENERIC_FAILURE,
+  unknown: GENERIC_FAILURE,
+};
+
 const ACTIVE_IMPORT_CONFLICT = 'Another street data refresh is already running';
 
 export type TerritoryImportStage =
@@ -69,6 +90,7 @@ type ImportRunner = (
   center: TerritoryDraftInput['center'],
   radiusMiles: number,
   onStage?: (stage: OvertureImportStage) => void,
+  onSource?: (source: OvertureImportSource) => void,
 ) => Promise<ImportedTerritoryInput>;
 
 type LifecycleOptions = {
@@ -119,6 +141,14 @@ function fingerprint(draft: TerritoryDraftInput): string {
     excludedSegmentIds: [...draft.excludedSegmentIds].sort(),
   };
   return createHash('sha256').update(JSON.stringify(semanticDraft)).digest('hex');
+}
+
+function importFailureCode(error: unknown, importCompleted: boolean): ImportFailureCode {
+  if (error instanceof OvertureImportError) return error.code;
+  if (error instanceof Error && error.name === 'TerritoryIdentityConflictError') {
+    return 'identity_conflict';
+  }
+  return importCompleted ? 'save_failed' : 'unknown';
 }
 
 function jobColumns(): string {
@@ -314,7 +344,7 @@ export function createTerritoryImportLifecycle(
     }
   }
 
-  function failActiveJob(id: string, scope: WorkspaceScope): void {
+  function failActiveJob(id: string, code: ImportFailureCode, scope: WorkspaceScope): void {
     const database = openSqliteDatabase(filename);
     try {
       database
@@ -325,7 +355,7 @@ export function createTerritoryImportLifecycle(
           WHERE id = ? AND church_id = ? AND territory_id = ?
             AND status IN ('queued', 'running')`,
         )
-        .run(SAFE_FAILURE, id, scope.churchId, scope.territoryId);
+        .run(failureMessages[code], id, scope.churchId, scope.territoryId);
     } finally {
       database.close();
     }
@@ -351,6 +381,7 @@ export function createTerritoryImportLifecycle(
 
   async function execute(job: ScopedJob, scope: WorkspaceScope): Promise<void> {
     let heartbeat: ReturnType<typeof setInterval> | undefined;
+    let importCompleted = false;
     try {
       try {
         runInWorkspace(scope, () => recordHeartbeat(job.id, scope));
@@ -365,13 +396,25 @@ export function createTerritoryImportLifecycle(
         }
       }, HEARTBEAT_INTERVAL_MS);
       heartbeat.unref();
-      const imported = await runImport(job.draft.center, job.draft.radiusMiles, (stage) => {
-        try {
-          runInWorkspace(scope, () => recordStage(job.id, stage, scope));
-        } catch {
-          // Progress reporting is best effort; the final transaction is authoritative.
-        }
-      });
+      const imported = await runImport(
+        job.draft.center,
+        job.draft.radiusMiles,
+        (stage) => {
+          try {
+            runInWorkspace(scope, () => recordStage(job.id, stage, scope));
+          } catch {
+            // Progress reporting is best effort; the final transaction is authoritative.
+          }
+        },
+        ({ release, schemaVersion }) => {
+          console.info('Territory import source selected', {
+            jobId: job.id,
+            release,
+            schemaVersion,
+          });
+        },
+      );
+      importCompleted = true;
       try {
         runInWorkspace(scope, () => recordStage(job.id, 'saving', scope));
       } catch {
@@ -381,9 +424,11 @@ export function createTerritoryImportLifecycle(
         replaceTerritoryFromImport(job.draft, imported, { filename, importJobId: job.id }),
       );
     } catch (error) {
-      console.error('Territory import failed', error);
+      const code = importFailureCode(error, importCompleted);
+      // Log codes only: error text may contain provider responses or church locations.
+      console.error('Territory import failed', { jobId: job.id, code });
       try {
-        runInWorkspace(scope, () => failActiveJob(job.id, scope));
+        runInWorkspace(scope, () => failActiveJob(job.id, code, scope));
       } catch {
         // The saved territory remains authoritative if error reporting is unavailable.
       }
