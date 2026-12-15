@@ -400,7 +400,8 @@ test('reports coarse importer stages without mixing them into the final payload'
     )})`,
   ]);
 
-  await readImporterProcess(child, requestedCenter, 1, 1_000, (stage) => stages.push(stage));
+  // Generous bound: Node can take over a second to start on a loaded machine.
+  await readImporterProcess(child, requestedCenter, 1, 30_000, (stage) => stages.push(stage));
 
   assert.deepEqual(stages, ['downloading_buildings', 'matching']);
 });
