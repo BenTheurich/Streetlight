@@ -200,6 +200,31 @@ test('an uncertain reconciliation locks mutations and reloads data without losin
   assert.equal(verified.sync?.kind, 'updated');
 });
 
+test('a saved reconciliation reports completed, active, and discarded packets', async () => {
+  const workflow = workflowWith({
+    load: async () =>
+      Response.json(workspace([packet('packet-a'), packet('packet-b'), packet('packet-c')])),
+    reconcile: async () =>
+      Response.json(
+        workspace([
+          packet('packet-a', 'completed'),
+          packet('packet-b'),
+          packet('packet-c', 'cancelled'),
+        ]),
+      ),
+  });
+  await workflow.act({ kind: 'load' });
+  await workflow.act({ kind: 'outcome', packetId: 'packet-a', outcome: 'taken' });
+  await workflow.act({ kind: 'outcome', packetId: 'packet-b', outcome: 'still-here' });
+  await workflow.act({ kind: 'outcome', packetId: 'packet-c', outcome: 'discarded' });
+  await workflow.act({ kind: 'confirm' });
+
+  assert.match(
+    ready(workflow).feedback?.detail ?? '',
+    /^1 packet recorded as completed on .*20.*\. 1 remains active\. 1 permanently discarded\.$/,
+  );
+});
+
 test('correction recovery retries the exact whole-packet undo', async () => {
   const attempts: Array<{ packetId: string; coveredOn: string | null }> = [];
   const history = workspace([packet('packet-history', 'completed')]);

@@ -84,9 +84,13 @@ html:has(.public-page) body.public-access-open {
 }
 
 .public-access-body {
+  /* Reserve a strip for the close button so scrolled fields never pass beneath it. */
+  margin-top: 72px;
+  /* Leave room for the label and focus ring when focus scrolls a field into view. */
+  scroll-padding-top: 36px;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 94px 42px 44px;
+  padding: 22px 42px 44px;
 }
 
 .public-access-heading {
@@ -172,8 +176,12 @@ html:has(.public-page) body.public-access-open {
 
 .public-access-field input:focus,
 .public-access-field textarea:focus {
-  border-color: #315f9d;
-  outline: 3px solid rgb(49 95 157 / 18%);
+  border-color: #2767e9;
+}
+
+.public-page .public-access-dialog :focus-visible {
+  outline: 3px solid #2767e9;
+  outline-offset: 2px;
 }
 
 .public-access-honeypot {
@@ -253,7 +261,7 @@ html:has(.public-page) body.public-access-open {
     width: 100vw;
   }
   .public-access-body {
-    padding: 86px 22px 34px;
+    padding: 14px 22px 34px;
   }
   .public-access-form {
     grid-template-columns: 1fr;

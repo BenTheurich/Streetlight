@@ -17,12 +17,20 @@ export function ChurchOnboarding({
   timeZones: string[];
 }) {
   const placeSearchRef = useRef<HTMLDivElement>(null);
+  const manualAddressRef = useRef<HTMLInputElement>(null);
   const focusManualAddressRef = useRef(false);
   const [address, setAddress] = useState('');
   const [placeSearchFailed, setPlaceSearchFailed] = useState(!mapsApiKey);
   const [timeZone, setTimeZone] = useState(initialTimeZone);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  // Every address problem, including the server's, names the address. Show it beside that field.
+  const addressError = /\baddress\b/i.test(error) ? error : '';
+  const addressErrorMessage = addressError && (
+    <p className="field-error" id="church-address-error" role="alert">
+      {addressError}
+    </p>
+  );
 
   useEffect(() => {
     const detected = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -40,7 +48,7 @@ export function ChurchOnboarding({
       selectionVersion += 1;
       setAddress('');
       setPlaceSearchFailed(true);
-      setError('Address search is unavailable. Enter the full church address below.');
+      setError('Address search is unavailable. Enter the full church address instead.');
     }
 
     void loadGoogleMaps(mapsApiKey)
@@ -107,6 +115,10 @@ export function ChurchOnboarding({
                   ? 'Enter the full church address.'
                   : 'Choose your church or address from the suggestions.',
               );
+              (placeSearchFailed
+                ? manualAddressRef.current
+                : (placeSearchRef.current?.firstElementChild as HTMLElement | null)
+              )?.focus();
               return;
             }
             setBusy(true);
@@ -143,24 +155,38 @@ export function ChurchOnboarding({
               Church or address
             </label>
             {placeSearchFailed ? (
-              <input
-                id="church-address"
-                value={address}
-                onChange={(event) => {
-                  setAddress(event.target.value);
-                  setError('');
-                }}
-                autoComplete="street-address"
-                placeholder="Search for your church or address"
-                ref={(input) => {
-                  if (!input || !focusManualAddressRef.current) return;
-                  focusManualAddressRef.current = false;
-                  input.focus();
-                }}
-              />
+              <>
+                <input
+                  aria-describedby={
+                    addressError
+                      ? 'church-address-help church-address-error'
+                      : 'church-address-help'
+                  }
+                  aria-invalid={addressError ? true : undefined}
+                  id="church-address"
+                  value={address}
+                  onChange={(event) => {
+                    setAddress(event.target.value);
+                    setError('');
+                  }}
+                  autoComplete="street-address"
+                  placeholder="Search for your church or address"
+                  ref={(input) => {
+                    manualAddressRef.current = input;
+                    if (!input || !focusManualAddressRef.current) return;
+                    focusManualAddressRef.current = false;
+                    input.focus();
+                  }}
+                />
+                <small id="church-address-help" style={{ fontSize: '0.85rem' }}>
+                  Include the street, city, and state.
+                </small>
+                {addressErrorMessage}
+              </>
             ) : (
               <>
                 <div ref={placeSearchRef} />
+                {addressErrorMessage}
                 <button
                   onClick={() => {
                     focusManualAddressRef.current = true;
@@ -196,7 +222,7 @@ export function ChurchOnboarding({
               value={timeZone}
             />
           </label>
-          {error && (
+          {error && !addressError && (
             <p className="field-error" role="alert">
               {error}
             </p>

@@ -1,3 +1,7 @@
+'use client';
+
+import { type FocusEvent, useRef } from 'react';
+
 export function AdministratorAccount({
   email,
   pendingPilotRequests = null,
@@ -5,11 +9,19 @@ export function AdministratorAccount({
   email: string;
   pendingPilotRequests?: number | null;
 }) {
+  const menuRef = useRef<HTMLElement>(null);
+
+  // A null target means the page or a non-focusable area was pressed; the native popover handles that.
+  function closeWhenFocusLeaves(event: FocusEvent<HTMLDivElement>) {
+    if (!event.relatedTarget || event.currentTarget.contains(event.relatedTarget)) return;
+    if (menuRef.current?.matches(':popover-open')) menuRef.current.hidePopover();
+  }
+
   return (
-    <div className="administrator-account">
+    // biome-ignore lint/a11y/noStaticElementInteractions: observes focus leaving the native controls inside.
+    <div className="administrator-account" onBlur={closeWhenFocusLeaves}>
       <button
         aria-label={`Administrator menu for ${email}`}
-        aria-haspopup="menu"
         className="administrator-account-trigger"
         popoverTarget="administrator-account-menu"
         type="button"
@@ -31,34 +43,29 @@ export function AdministratorAccount({
           />
         </svg>
       </button>
-      <div
+      <nav
+        aria-label="Administrator account"
         className="administrator-account-menu"
         id="administrator-account-menu"
         popover="auto"
-        role="menu"
+        ref={menuRef}
       >
         <span>Signed in as</span>
         <strong>{email}</strong>
-        <a href="/account" role="menuitem">
-          Account
-        </a>
+        <a href="/account">Account</a>
         {pendingPilotRequests !== null && (
           <>
-            <a href="/pilot-requests" role="menuitem">
-              Pilot requests
+            <a href="/pilot-requests">
+              Access requests{' '}
               {pendingPilotRequests > 0 && (
                 <span className="administrator-account-badge">{pendingPilotRequests}</span>
               )}
             </a>
-            <a href="/church-accounts" role="menuitem">
-              Church accounts
-            </a>
+            <a href="/church-accounts">Church accounts</a>
           </>
         )}
-        <a href="/logout" role="menuitem">
-          Sign out
-        </a>
-      </div>
+        <a href="/logout">Sign out</a>
+      </nav>
     </div>
   );
 }

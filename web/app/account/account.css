@@ -1,3 +1,10 @@
+/* Sits directly under the church name in the page heading. */
+.account-standard-access {
+  margin: -16px 0 24px;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
 .account-access-section {
   display: grid;
   grid-template-columns: 120px minmax(0, 1fr);

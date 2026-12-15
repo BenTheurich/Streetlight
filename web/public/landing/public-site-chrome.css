@@ -1,3 +1,13 @@
+/* Padding enlarges the target; the matching negative margin keeps the visual spacing. */
+.public-site-nav a,
+.site-footer .site-footer-links a {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  margin-inline: -8px;
+  padding-inline: 8px;
+}
+
 .public-site-nav a:is(:hover, :focus-visible, [aria-current="page"]) {
   text-decoration-line: underline;
   text-decoration-thickness: 2px;
@@ -11,7 +21,7 @@
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   gap: 24px;
-  padding: 18px clamp(24px, 5vw, 78px);
+  padding: 15px clamp(24px, 5vw, 78px);
   color: var(--ink);
   border-top: 1px solid rgba(16, 26, 41, 0.2);
   background: var(--paper);
@@ -38,7 +48,7 @@
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 10px 24px;
+  gap: 0 24px;
 }
 
 .site-footer .site-footer-links a {
@@ -68,7 +78,7 @@
     align-items: flex-start;
     flex-direction: column;
     justify-content: center;
-    gap: 10px;
+    gap: 0;
   }
 
   .site-footer-links {
@@ -77,5 +87,21 @@
 
   .site-footer .site-footer-verse {
     text-align: left;
+  }
+}
+
+/* Four release links must fit the narrowest phones without leaving the screen. */
+@media (max-width: 340px) {
+  .public-site-nav {
+    inset-inline: 8px;
+    gap: 12px;
+  }
+
+  .public-site-nav a {
+    min-width: 44px;
+    justify-content: center;
+    margin-inline: 0;
+    padding-inline: 0;
+    font-size: 11px;
   }
 }

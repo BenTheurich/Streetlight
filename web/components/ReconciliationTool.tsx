@@ -20,33 +20,27 @@ function formatDate(value: string): string {
   );
 }
 
-function batchOptionLabel(batch: ReconciliationBatchSummary): string {
+// The select cuts long labels off at the end, so the count and date come before the name.
+function batchOptionLabel(batch: ReconciliationBatchSummary, count: string): string {
   const automaticPrefix = 'Outreach batch - ';
-  const historyPrefix = 'Outreach history - ';
-  const automaticTimestamp = batch.name.startsWith(automaticPrefix)
-    ? batch.name.slice(automaticPrefix.length)
-    : null;
-  const name = automaticTimestamp
-    ? 'Outreach batch'
-    : batch.name.startsWith(historyPrefix)
-      ? 'Outreach history'
-      : batch.name;
-  const timestamp =
-    automaticTimestamp ??
-    (batch.finalizedAt
-      ? new Intl.DateTimeFormat(undefined, {
-          dateStyle: 'medium',
-          timeStyle: 'short',
-        }).format(new Date(batch.finalizedAt))
-      : 'Not finalized');
-  return `${name} · ${timestamp} · ${batch.counts.active} active`;
+  if (batch.name.startsWith(automaticPrefix)) {
+    return `${count} · ${batch.name.slice(automaticPrefix.length)}`;
+  }
+  const name = batch.name.startsWith('Outreach history - ') ? 'Outreach history' : batch.name;
+  if (!batch.finalizedAt) return `${count} · Not finalized · ${name}`;
+  const finalizedAt = new Date(batch.finalizedAt);
+  const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(finalizedAt);
+  const time = new Intl.DateTimeFormat(undefined, { timeStyle: 'short' }).format(finalizedAt);
+  return `${count} · ${date} · ${name} · ${time}`;
+}
+
+function activeBatchOptionLabel(batch: ReconciliationBatchSummary): string {
+  return batchOptionLabel(batch, `${batch.counts.active} active`);
 }
 
 function historyBatchOptionLabel(batch: ReconciliationBatchSummary): string {
-  return batchOptionLabel(batch).replace(
-    /\d+ active$/,
-    `${batch.counts.completed + batch.counts.cancelled} records`,
-  );
+  const records = batch.counts.completed + batch.counts.cancelled;
+  return batchOptionLabel(batch, `${records} ${records === 1 ? 'record' : 'records'}`);
 }
 
 export function ReconciliationTool({
@@ -77,6 +71,11 @@ export function ReconciliationTool({
     workflow.getSnapshot,
   );
   const selectedPacketRef = useRef<HTMLElement | null>(null);
+  const reviewRef = useRef<HTMLElement | null>(null);
+  const reviewHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const reviewButtonRef = useRef<HTMLButtonElement | null>(null);
+  const reviewPresentationRef = useRef<'closed' | 'opened-hidden' | 'shown'>('closed');
+  const returnFocusToReviewRef = useRef(false);
   const ready = snapshot.kind === 'ready' ? snapshot : null;
   const workspace = ready?.accepted ?? null;
   const projection = ready?.projection ?? null;
@@ -126,6 +125,37 @@ export function ReconciliationTool({
     );
     return () => cancelAnimationFrame(frame);
   }, [active, reconciliationView, selectedPacketId]);
+
+  // The review follows the packet list, so a long batch would leave its outcomes out of view. Its
+  // heading takes focus so the outcomes are read before Confirm. A review that opened after the
+  // administrator left this view is scrolled into place on return without moving their focus.
+  useEffect(() => {
+    if (!reviewing) {
+      reviewPresentationRef.current = 'closed';
+      return;
+    }
+    const presentation = reviewPresentationRef.current;
+    if (!active) {
+      if (presentation === 'closed') reviewPresentationRef.current = 'opened-hidden';
+      return;
+    }
+    if (presentation === 'shown') return;
+    reviewPresentationRef.current = 'shown';
+    reviewRef.current?.scrollIntoView({ block: 'start' });
+    if (presentation === 'closed') reviewHeadingRef.current?.focus({ preventScroll: true });
+  }, [active, reviewing]);
+
+  // Back removes itself, and Review stays disabled while packets are still being checked.
+  useEffect(() => {
+    if (!active || reviewing) {
+      returnFocusToReviewRef.current = false;
+      return;
+    }
+    if (!returnFocusToReviewRef.current || refreshing) return;
+    returnFocusToReviewRef.current = false;
+    if (document.activeElement === document.body) reviewButtonRef.current?.focus();
+  }, [active, refreshing, reviewing]);
+
   const activeBatches = projection?.activeBatches ?? [];
   const historyBatches = projection?.historyBatches ?? [];
   const visibleBatches = projection?.visibleBatches ?? [];
@@ -150,6 +180,16 @@ export function ReconciliationTool({
     ? null
     : correctedPacketId;
   const reviewReady = projection?.submission != null;
+  // Until the packets are reloaded, the saved result is unknown or out of date, so show only what
+  // the administrator chose and predict nothing.
+  const confirmNeedsReload = feedback?.operation === 'confirm' && feedback.recovery === 'reload';
+  const reviewOutcomes = [
+    [confirmNeedsReload ? 'Chosen as taken' : 'Recorded as completed', preview.complete],
+    [confirmNeedsReload ? 'Chosen as still here' : 'Remaining active', preview.active],
+    [confirmNeedsReload ? 'Chosen as discarded' : 'Permanently discarded', preview.cancel],
+  ] as const;
+  const warnsOfDiscard = preview.cancel.length > 0 && !confirmNeedsReload;
+  const discardCount = `${preview.cancel.length} ${preview.cancel.length === 1 ? 'packet' : 'packets'}`;
   const packetById = new Map(batch?.packets.map((packet) => [packet.id, packet]) ?? []);
 
   async function confirm(): Promise<void> {
@@ -362,7 +402,7 @@ export function ReconciliationTool({
                     options={visibleBatches.map((candidate) => ({
                       label:
                         reconciliationView === 'active'
-                          ? batchOptionLabel(candidate)
+                          ? activeBatchOptionLabel(candidate)
                           : historyBatchOptionLabel(candidate),
                       value: candidate.id,
                     }))}
@@ -417,8 +457,8 @@ export function ReconciliationTool({
                               <strong>{packet.start.address}</strong>
                               <span>
                                 {packet.estimatedTracts} estimated tract
-                                {packet.estimatedTracts === 1 ? '' : 's'} ·{' '}
-                                {packet.kind === 'apartment' ? 'Apartment' : 'Street'}
+                                {packet.estimatedTracts === 1 ? '' : 's'}
+                                {packet.kind === 'apartment' ? ' · Apartment' : ''}
                               </span>
                               <span className="reconciliation-packet-code">{packet.code}</span>
                             </button>
@@ -461,7 +501,7 @@ export function ReconciliationTool({
                               : outcome === 'taken'
                                 ? 'Will be marked completed'
                                 : outcome === 'discarded'
-                                  ? 'Cancels this packet and returns its streets for future generation.'
+                                  ? 'Permanently discards this packet and returns its streets for future generation.'
                                   : 'Choose one outcome'}
                           </span>
                           {correctionStatus(packet.id)}
@@ -524,7 +564,7 @@ export function ReconciliationTool({
                               <span>
                                 {packet.status === 'completed'
                                   ? `Completed ${packet.completedOn ? formatDate(packet.completedOn) : ''}`
-                                  : 'Cancelled'}
+                                  : 'Discarded'}
                               </span>
                               <span className="reconciliation-packet-code">{packet.code}</span>
                             </button>
@@ -597,39 +637,41 @@ export function ReconciliationTool({
                 </section>
               )}
               {reconciliationView === 'active' && reviewing && batch && (
-                <section className="reconciliation-review">
-                  <h2>Review reconciliation</h2>
-                  <strong className="reconciliation-review-summary">
-                    {preview.complete.length} packet
-                    {preview.complete.length === 1 ? '' : 's'} will be recorded as completed
-                  </strong>
-                  <p>
-                    Coverage date: {formatDate(workspace.asOf)}. If you confirm after midnight,
-                    Streetlight records the new date.
-                  </p>
-                  {(
-                    [
-                      ['Mark completed', preview.complete],
-                      ['Keep active', preview.active],
-                      ['Discard and release', preview.cancel],
-                    ] as const
-                  ).map(([label, ids]) => (
-                    <div key={label}>
-                      <strong>{label}</strong>
-                      {ids.length === 0 ? (
-                        <span>None</span>
-                      ) : (
-                        ids.map((id) => <span key={id}>{packetById.get(id)?.start.address}</span>)
-                      )}
-                    </div>
-                  ))}
+                <section className="reconciliation-review" ref={reviewRef}>
+                  <h2 ref={reviewHeadingRef} tabIndex={-1}>
+                    Review reconciliation
+                  </h2>
+                  <dl className="progress-metrics">
+                    {reviewOutcomes.map(([label, ids]) => (
+                      <div key={label}>
+                        <dt>{label}</dt>
+                        <dd>{ids.length}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                  {!confirmNeedsReload && (
+                    <p>
+                      Coverage date: {formatDate(workspace.asOf)}. If you confirm after midnight,
+                      Streetlight records the new date.
+                    </p>
+                  )}
+                  {reviewOutcomes
+                    .filter(([, ids]) => ids.length > 0)
+                    .map(([label, ids]) => (
+                      <div key={label}>
+                        <strong>{label}</strong>
+                        {ids.map((id) => (
+                          <span key={id}>{packetById.get(id)?.start.address}</span>
+                        ))}
+                      </div>
+                    ))}
                 </section>
               )}
             </>
           )}
         </div>
         <div className="sidebar-actions">
-          {reconciliationView === 'active' && batch && activePackets.length > 0 && (
+          {reconciliationView === 'active' && !reviewing && batch && activePackets.length > 0 && (
             <p aria-live="polite" className="reconciliation-outcome-summary">
               {preview.unreviewed.length > 0 && (
                 <>
@@ -641,14 +683,7 @@ export function ReconciliationTool({
                 </>
               )}
               {preview.active.length} still here · {preview.complete.length} will be completed
-              {preview.cancel.length > 0 ? ` · ${preview.cancel.length} will be cancelled` : ''}
-            </p>
-          )}
-          {reconciliationView === 'active' && reviewing && preview.cancel.length > 0 && (
-            <p>
-              <strong className="packet-warning">Discarding cannot be undone.</strong>{' '}
-              {preview.cancel.length} {preview.cancel.length === 1 ? 'packet' : 'packets'} will be
-              permanently cancelled.
+              {preview.cancel.length > 0 ? ` · ${preview.cancel.length} will be discarded` : ''}
             </p>
           )}
           {unlistedCorrectionId && correctionStatus(unlistedCorrectionId)}
@@ -679,6 +714,12 @@ export function ReconciliationTool({
               />
             )
           )}
+          {reconciliationView === 'active' && reviewing && warnsOfDiscard && (
+            <p id="reconciliation-discard-warning">
+              <strong className="packet-warning">Discarding cannot be undone.</strong>{' '}
+              {discardCount} will be permanently discarded.
+            </p>
+          )}
           {reconciliationView === 'active' && batch && activePackets.length > 0 && (
             <div className={reviewing ? 'reviewing' : ''}>
               {reviewing ? (
@@ -686,27 +727,39 @@ export function ReconciliationTool({
                   <button
                     className="secondary"
                     disabled={mutationControlsDisabled}
-                    onClick={() => void workflow.act({ kind: 'review', reviewing: false })}
+                    onClick={() => {
+                      returnFocusToReviewRef.current = true;
+                      void workflow.act({ kind: 'review', reviewing: false });
+                    }}
                     type="button"
                   >
                     Back
                   </button>
                   <button
+                    aria-describedby={warnsOfDiscard ? 'reconciliation-discard-warning' : undefined}
+                    className={confirmNeedsReload ? 'secondary' : undefined}
                     disabled={mutationControlsDisabled || refreshing}
                     onClick={() => void confirm()}
                     type="button"
                   >
                     {busy
                       ? 'Saving…'
-                      : feedback?.operation === 'confirm' && feedback.tone === 'error'
-                        ? 'Try reconciliation again'
-                        : 'Confirm reconciliation'}
+                      : feedback?.operation === 'confirm' &&
+                          feedback.tone === 'error' &&
+                          !confirmNeedsReload
+                        ? warnsOfDiscard
+                          ? `Try again and discard ${discardCount}`
+                          : 'Try reconciliation again'
+                        : warnsOfDiscard
+                          ? `Confirm and discard ${discardCount}`
+                          : 'Confirm reconciliation'}
                   </button>
                 </>
               ) : (
                 <button
                   disabled={!reviewReady || mutationControlsDisabled || refreshing}
                   onClick={() => void workflow.act({ kind: 'review', reviewing: true })}
+                  ref={reviewButtonRef}
                   type="button"
                 >
                   {refreshing ? 'Checking packets…' : 'Review reconciliation'}

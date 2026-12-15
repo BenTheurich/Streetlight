@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { FinalizedBatch } from './packet-finalization.ts';
-import { createPacketPreparation } from './packet-preparation.ts';
+import {
+  createPacketPreparation,
+  importWarningGuidance,
+  proposalWarningGuidance,
+} from './packet-preparation.ts';
 
 const proposal = {
   targetHomes: 30,
@@ -178,6 +182,94 @@ test('a rejected finalization can regenerate and selection indexes remain the re
   assert.deepEqual(workflow.getSnapshot().result?.proposalIndexes, [1]);
 });
 
+test('deleting a proposal clears only the outdated generated count', async () => {
+  let generated = true;
+  const { workflow } = setup(async (url) => {
+    if (String(url).endsWith('/finalize'))
+      return Response.json({ error: 'Generate proposals again' }, { status: 409 });
+    if (String(url) !== '/api/packet-proposals')
+      return Response.json({ error: 'Could not render packet maps' }, { status: 502 });
+    return generated
+      ? Response.json({
+          ...proposals,
+          proposals: [proposal, proposal, proposal],
+          proposalIndexes: [0, 1, 2],
+        })
+      : Response.json({ error: 'Could not generate' }, { status: 503 });
+  });
+  await workflow.generate();
+  assert.match(workflow.getSnapshot().feedback?.detail ?? '', /Generated 3/);
+  workflow.deleteProposal(0);
+  assert.equal(workflow.getSnapshot().feedback, null);
+  assert.deepEqual(workflow.getSnapshot().result?.proposalIndexes, [1, 2]);
+
+  generated = false;
+  const failures = [
+    () => workflow.generate(),
+    () => workflow.finalize(),
+    () => workflow.download('newest'),
+    () => workflow.download({ batchId: 'batch-a' }),
+  ];
+  for (const fail of failures) {
+    generated = true;
+    await workflow.generate();
+    generated = false;
+    await fail();
+    const { feedback } = workflow.getSnapshot();
+    assert.equal(feedback?.tone, 'error');
+    workflow.deleteProposal(0);
+    assert.equal(workflow.getSnapshot().result?.proposals.length, 2);
+    assert.equal(workflow.getSnapshot().feedback, feedback);
+  }
+  assert.deepEqual(workflow.getSnapshot().feedback?.retryTarget, { batchId: 'batch-a' });
+});
+
+test('row edits and replaced proposals clear only the outdated generated count', async () => {
+  let respond = async () => Response.json(proposals);
+  const { workflow } = setup(async () => respond());
+  const changes = [
+    () => workflow.updateRow(0, 'quantity', '2'),
+    () => workflow.updateRow(0, 'targetHomes', '45'),
+    () => workflow.addRow(),
+    () => workflow.removeRow(1),
+    () => workflow.receiveResult(null),
+  ];
+  for (const change of changes) {
+    respond = async () => Response.json(proposals);
+    await workflow.generate();
+    const generated = workflow.getSnapshot();
+    assert.match(generated.feedback?.detail ?? '', /Generated 1/);
+    // The parent passes the same proposals back after each generation.
+    workflow.receiveResult(generated.result);
+    assert.equal(workflow.getSnapshot(), generated);
+    change();
+    assert.equal(workflow.getSnapshot().result, null);
+    assert.equal(workflow.getSnapshot().feedback, null);
+  }
+
+  respond = async () => Response.json({ error: 'Could not complete' }, { status: 503 });
+  const failures = [() => workflow.generate(), () => workflow.download({ batchId: 'batch-a' })];
+  for (const fail of failures) {
+    await fail();
+    const { feedback } = workflow.getSnapshot();
+    assert.equal(feedback?.tone, 'error');
+    workflow.receiveResult(proposals);
+    for (const change of changes) {
+      change();
+      assert.equal(workflow.getSnapshot().feedback, feedback);
+    }
+  }
+  assert.deepEqual(workflow.getSnapshot().feedback?.retryTarget, { batchId: 'batch-a' });
+
+  workflow.receiveResult(proposals);
+  respond = async () => Promise.reject(new TypeError('connection lost'));
+  await workflow.finalize();
+  const uncertain = workflow.getSnapshot();
+  assert.equal(uncertain.operation?.kind, 'uncertain');
+  for (const change of changes) change();
+  assert.equal(workflow.getSnapshot(), uncertain);
+});
+
 test('parent proposal echoes preserve the review and region changes retain saved PDF recovery', async () => {
   const { workflow } = setup(async (url) =>
     String(url).endsWith('/finalize')
@@ -323,4 +415,72 @@ test('a rejected finalization does not repeat the final period of the server mes
     workflow.getSnapshot().feedback?.detail,
     'Packet proposals changed. Generate proposals again. Your reviewed proposals are still here.',
   );
+});
+
+test('import warnings suggest extra tracts only when the reasons affect tract estimates', () => {
+  const unnamed = '2 populated road groups still have no supported street name.';
+  const mismatch =
+    '3 road groups have materially different address and residential-building counts.';
+  const unmatched = '4 residential building footprints could not be matched to a road.';
+  const headline = (...reasons: string[]) => importWarningGuidance(reasons).headline;
+  assert.equal(headline(unnamed, mismatch, unmatched), 'Some tract estimates may be low.');
+  assert.equal(headline(unnamed, mismatch), 'Some tract estimates may be off.');
+  assert.match(importWarningGuidance([mismatch]).action, /extra tracts/);
+  assert.equal(headline(unnamed), 'Some map data may be incomplete.');
+  assert.doesNotMatch(importWarningGuidance([unnamed]).action, /extra tracts/);
+});
+
+test('import warnings shorten to their numbers and keep unrecognized warnings as written', () => {
+  const reasons = (...warnings: string[]) => importWarningGuidance(warnings).reasons;
+  assert.equal(
+    reasons(
+      'Address matching is below the 95% reliability target (91.0% matched).',
+      '5 residential building footprints could not be matched to a road.',
+      '31 populated road groups still have no supported street name.',
+      '218 road groups have materially different address and residential-building counts.',
+    ),
+    '91.0% of addresses matched (target 95%) · 5 buildings unmatched · 31 unnamed road groups · 218 road groups with differing home counts',
+  );
+  assert.equal(
+    reasons(
+      '1 residential building footprint could not be matched to a road.',
+      '1 populated road group still has no supported street name.',
+      '1 road group has materially different address and residential-building counts.',
+    ),
+    '1 building unmatched · 1 unnamed road group · 1 road group with differing home counts',
+  );
+  const unknown = 'A future importer warning.';
+  assert.equal(
+    reasons('2 populated road groups still have no supported street name.', unknown),
+    `2 unnamed road groups · ${unknown}`,
+  );
+  assert.equal(importWarningGuidance([unknown]).headline, 'Some map data may be incomplete.');
+});
+
+test('missing address points make estimates unreliable and outrank other import warnings', () => {
+  const guidance = importWarningGuidance([
+    '4 residential building footprints could not be matched to a road.',
+    'No usable address points were available for this territory.',
+  ]);
+  assert.equal(guidance.headline, 'Tract estimates are unreliable and may be low.');
+  assert.doesNotMatch(guidance.action, /few extra tracts/);
+  assert.equal(guidance.reasons, '4 buildings unmatched · No usable address points');
+});
+
+test('a smaller packet size is never offered as the fix for a missing starting address', () => {
+  const cleanup = 'Some overdue streets need a smaller cleanup packet.';
+  const missing = 'Skipped a connected area because no usable starting address was available.';
+  const fewer = 'Generated fewer packets because no more sensible eligible streets were available.';
+  assert.deepEqual(proposalWarningGuidance([cleanup, fewer], true), [
+    `${cleanup} Adding a smaller packet size and generating again may reach them.`,
+    fewer,
+  ]);
+  assert.deepEqual(proposalWarningGuidance([cleanup, fewer], false), [cleanup, fewer]);
+  for (const canRegenerate of [true, false]) {
+    assert.deepEqual(proposalWarningGuidance([missing, cleanup, fewer], canRegenerate), [
+      missing,
+      'A smaller packet size cannot fix a missing starting address, but it may reach other overdue streets.',
+      fewer,
+    ]);
+  }
 });

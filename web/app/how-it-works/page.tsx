@@ -32,7 +32,7 @@ const steps = [
   {
     id: 'reconcile',
     title: 'Bring the results back to the map.',
-    body: 'After outreach, compare the batch with the paper packets still on hand. Streetlight records which packets were completed, keeps unused packets available for another session, and returns cancelled streets for future packet generation. The coverage map then remembers when each street received outreach. The paper process stays simple; Streetlight keeps the long-term memory.',
+    body: 'After outreach, compare the packet list with the sheets left on the table. Still here keeps a sheet ready for another session. Taken means the sheet is gone and records its streets as completed. Discarded is for a sheet you are throwing away unused, and it frees those streets for future packets. Review your choices and confirm before Streetlight records anything. The paper process stays simple; Streetlight keeps the long-term memory.',
   },
 ] as const;
 
@@ -86,28 +86,35 @@ export default function HowItWorksPage() {
               <Image
                 sizes="(max-width: 900px) calc(100vw - 48px), min(52vw, 640px)"
                 alt="An administrator reviewing a connected Streetlight packet proposal before finalizing it"
-                height={1000}
-                src="/landing/packet-proposal-review.jpg"
-                width={1600}
+                height={900}
+                src="/landing/packet-proposal-review-v2.webp"
+                width={1440}
               />
             </figure>
           </section>
 
-          <section
-            className="workflow-group workflow-paper"
-            aria-label="Paper packets and reconciliation"
-          >
-            <div className="workflow-copy">
-              <WorkflowStep index={3} />
-              <WorkflowStep index={4} />
-            </div>
+          <section className="workflow-group workflow-paper" aria-label="Printed packets">
+            <WorkflowStep index={3} />
             <figure>
               <Image
                 sizes="(max-width: 900px) min(80vw, 420px), 390px"
                 alt="A one-page volunteer packet with highlighted streets, estimated homes, a starting address, and a QR code for directions"
-                height={968}
-                src="/landing/packet-page-v2.webp"
-                width={748}
+                height={1584}
+                src="/landing/packet-page-v3.webp"
+                width={1224}
+              />
+            </figure>
+          </section>
+
+          <section className="workflow-group workflow-reconcile" aria-label="Reconciliation">
+            <WorkflowStep index={4} />
+            <figure>
+              <Image
+                sizes="(max-width: 900px) calc(100vw - 48px), min(52vw, 640px)"
+                alt="Packets being reconciled in Streetlight, with Still here, Taken, and Discarded choices for each paper sheet"
+                height={480}
+                src="/landing/reconciliation-review.webp"
+                width={680}
               />
             </figure>
           </section>

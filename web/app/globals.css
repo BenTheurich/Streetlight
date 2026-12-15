@@ -135,6 +135,12 @@ button.danger {
   color: var(--red);
 }
 
+button.danger:not(:disabled):hover {
+  border-color: var(--error-ink);
+  background: var(--error-surface);
+  color: var(--error-ink);
+}
+
 input,
 textarea {
   width: 100%;

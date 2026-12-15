@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { coverageRoads } from '@/lib/coverage';
 import { loadGoogleMaps } from '@/lib/google-maps-browser';
@@ -33,6 +33,14 @@ type PendingAddress = {
 type ReviewSection = 'region' | 'apartments' | 'roads' | 'quality';
 
 const REVIEW_SECTION_CLOSE_MS = 150;
+// Dragging a selection box needs a mouse or trackpad. A touchscreen computer still has one.
+const TOUCH_ONLY_QUERY = 'not all and (any-pointer: fine)';
+
+function subscribeToTouchOnly(onChange: () => void) {
+  const query = window.matchMedia(TOUCH_ONLY_QUERY);
+  query.addEventListener('change', onChange);
+  return () => query.removeEventListener('change', onChange);
+}
 
 function apartmentConfiguration(
   site: ApartmentSite,
@@ -115,7 +123,13 @@ export function TerritoryEditor({
   const [placeSearchFailed, setPlaceSearchFailed] = useState(!mapsApiKey);
   const [addressError, setAddressError] = useState('');
   const [notice, setNotice] = useState(view.notice);
+  const touchOnly = useSyncExternalStore(
+    subscribeToTouchOnly,
+    () => window.matchMedia(TOUCH_ONLY_QUERY).matches,
+    () => false,
+  );
   const addressInputRef = useRef<HTMLInputElement>(null);
+  const focusChangeAddressRef = useRef(false);
   const placeSearchRef = useRef<HTMLDivElement>(null);
   const reviewSectionTransitionRef = useRef<number | null>(null);
 
@@ -249,6 +263,11 @@ export function TerritoryEditor({
 
   useEffect(() => setNotice(view.notice), [view.notice]);
 
+  // Never leave the map waiting for a drag once its button is gone.
+  useEffect(() => {
+    if (touchOnly || !active) setBoxSelectionArmed(false);
+  }, [active, touchOnly]);
+
   useEffect(() => {
     if (!view.warnBeforeUnload) {
       return;
@@ -285,7 +304,7 @@ export function TerritoryEditor({
       if (disposed) return;
       workflow.edit({ kind: 'address-candidate', candidate: null });
       setAddressQuery('');
-      setAddressError('Address search is unavailable. Enter the full church address below.');
+      setAddressError('Address search is unavailable. Enter the full church address instead.');
       setPlaceSearchFailed(true);
     }
 
@@ -418,6 +437,7 @@ export function TerritoryEditor({
     setNotice('Looking up address…');
     const result = await workflow.resolveAddress(addressQuery);
     setNotice(result.ok ? 'Address found. Confirm the new church location.' : result.message);
+    if (!result.ok) addressInputRef.current?.focus();
   }
 
   async function saveApartmentConfiguration(input: ApartmentSiteConfigurationInput) {
@@ -442,6 +462,7 @@ export function TerritoryEditor({
       center: pendingAddress.center,
     });
     setAddressQuery(pendingAddress.formattedAddress);
+    focusChangeAddressRef.current = true;
     setAddressEditing(false);
     setNotice('Church location changed in this draft. Road adjustments stayed in place.');
   }
@@ -449,7 +470,10 @@ export function TerritoryEditor({
   async function saveChanges(leaveAfterSave = false) {
     await workflow.save(leaveAfterSave ? 'leave' : 'stay');
   }
-  const operationPlacement = 'placement' in view.operation ? view.operation.placement : 'surface';
+  const leaving = pendingLeave && active;
+  // The leave dialog makes everything behind it inert, so its recovery status belongs inside it.
+  const operationPlacement =
+    !leaving && 'placement' in view.operation ? view.operation.placement : 'surface';
   const retryAvailable = active && saveFailure?.recovery === 'retry';
   const saveStatus =
     saving || importing || saveFailure || disconnected || backgroundImportComplete ? (
@@ -568,7 +592,7 @@ export function TerritoryEditor({
                 </span>
               )}
             </div>
-            {active && (
+            {active && !touchOnly && (
               <div className="map-selection-tools">
                 <button
                   aria-pressed={boxSelectionArmed}
@@ -646,6 +670,11 @@ export function TerritoryEditor({
                   <div className="address-card">
                     <strong>{draft.originAddress}</strong>
                     <button
+                      ref={(button) => {
+                        if (!button || !focusChangeAddressRef.current) return;
+                        focusChangeAddressRef.current = false;
+                        button.focus();
+                      }}
                       onClick={() => {
                         setPlaceSearchFailed(!mapsApiKey);
                         setAddressError('');
@@ -665,12 +694,23 @@ export function TerritoryEditor({
                     </label>
                     {placeSearchFailed ? (
                       <input
+                        aria-describedby={
+                          addressProblem
+                            ? 'church-address-help church-address-error'
+                            : 'church-address-help'
+                        }
+                        aria-invalid={addressProblem ? true : undefined}
                         autoComplete="street-address"
                         id="church-address"
                         onChange={(event) => {
                           setAddressQuery(event.target.value);
                           setAddressError('');
                           workflow.edit({ kind: 'address-candidate', candidate: null });
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key !== 'Enter' || geocoding || !addressQuery.trim()) return;
+                          event.preventDefault();
+                          void lookUpAddress();
                         }}
                         placeholder="Search for your church or address"
                         ref={addressInputRef}
@@ -692,8 +732,11 @@ export function TerritoryEditor({
                         </button>
                       </>
                     )}
+                    {placeSearchFailed && (
+                      <small id="church-address-help">Include the street, city, and state.</small>
+                    )}
                     {addressProblem && (
-                      <p className="field-error" role="alert">
+                      <p className="field-error" id="church-address-error" role="alert">
                         {addressProblem}
                       </p>
                     )}
@@ -701,7 +744,9 @@ export function TerritoryEditor({
                       <button
                         className="secondary"
                         onClick={() => {
+                          focusChangeAddressRef.current = true;
                           setAddressEditing(false);
+                          setAddressError('');
                           setAddressQuery(draft.originAddress);
                           workflow.edit({ kind: 'address-candidate', candidate: null });
                         }}
@@ -756,6 +801,7 @@ export function TerritoryEditor({
                     <span className="sr-only">Boundary distance in miles</span>
                     <input
                       aria-describedby={radiusError ? 'radius-error' : undefined}
+                      aria-invalid={radiusError ? true : undefined}
                       max="5"
                       min="1"
                       onChange={(event) => {
@@ -1118,8 +1164,9 @@ export function TerritoryEditor({
                   />
                 </label>
                 <p className="section-help road-review-help">
-                  Search by street name, or select roads directly on the map. Shift-click adds or
-                  removes roads; Shift-drag selects road segments.
+                  {touchOnly
+                    ? 'Search by street name, or tap a road on the map. Change one road at a time, or search to select a whole street.'
+                    : 'Search by street name, or select roads directly on the map. Shift-click adds or removes roads; Shift-drag selects road segments.'}
                 </p>
                 {normalizedRoadSearch && (
                   <div className="road-search-results">
@@ -1347,7 +1394,7 @@ export function TerritoryEditor({
 
         {(apartmentSaveFailure ||
           (operationPlacement === 'surface' && saveStatus) ||
-          (pendingLeave && active) ||
+          leaving ||
           canSave ||
           retryAvailable) && (
           <div className="sidebar-actions">
@@ -1377,11 +1424,12 @@ export function TerritoryEditor({
                 tone="error"
               />
             )}
-            {operationPlacement === 'surface' && saveStatus}
-            {pendingLeave && active ? (
+            {!leaving && operationPlacement === 'surface' && saveStatus}
+            {leaving ? (
               <UnsavedChangesDialog
                 disabled={leaveControlsDisabled}
                 onStay={onStay}
+                status={saveStatus}
                 title="Save region changes before leaving?"
               >
                 <button

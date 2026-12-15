@@ -1,7 +1,14 @@
 'use client';
 
 import Image from 'next/image';
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import type { CoverageWorkspace } from '@/lib/coverage';
 import { retainCoverageSelection } from '@/lib/coverage';
 import type { StreetlightMapType } from '@/lib/google-maps-browser';
@@ -25,6 +32,7 @@ import { PacketProposalMap } from './PacketProposalMap';
 import { PrintoutSettings } from './PrintoutSettings';
 import { ReconciliationTool } from './ReconciliationTool';
 import { TerritoryEditor } from './TerritoryEditor';
+import { FollowViewFocusContext } from './ToolViewSwitcher';
 import { useOutreachProgress } from './useOutreachProgress';
 import { WorkspaceMap } from './WorkspaceMap';
 
@@ -94,6 +102,18 @@ export function StreetlightWorkspace({
   const pendingSetupViewRef = useRef<SetupView | null>(null);
   pendingToolRef.current = pendingTool;
   pendingSetupViewRef.current = pendingSetupView;
+  const workspaceRef = useRef<HTMLElement>(null);
+  const followViewFocusRef = useRef(false);
+  // A prompt keeps the request waiting until the administrator leaves or stays.
+  useLayoutEffect(() => {
+    if (!followViewFocusRef.current || pendingSetupView) return;
+    followViewFocusRef.current = false;
+    workspaceRef.current
+      ?.querySelector<HTMLButtonElement>(
+        '.territory-sidebar:not([hidden]) > .tool-view-switcher [aria-pressed="true"]',
+      )
+      ?.focus();
+  });
   const setupMap = territoryMapMode(tool, setupView);
   const [mapLifecycle, setMapLifecycle] = useState<MapOverlayLifecycle | null>(null);
   const [mapData, setMapData] = useState<OpenMapData | null>(null);
@@ -164,6 +184,12 @@ export function StreetlightWorkspace({
     setPendingTool(null);
     setPendingSetupView(null);
   }, []);
+
+  function staySetup(): void {
+    followViewFocusRef.current = false;
+    setPendingTool(null);
+    setPendingSetupView(null);
+  }
 
   const handleRegionAccepted = useCallback(
     async ({
@@ -267,163 +293,161 @@ export function StreetlightWorkspace({
           pendingPilotRequests={pendingPilotRequests}
         />
       </header>
-      <main className="territory-workspace">
-        <section className="map-panel">
-          <WorkspaceMap
-            apiKey={mapsApiKey}
-            camera={mapCamera}
-            data={mapData}
-            mapType={mapType}
-            onCameraChange={setMapCamera}
-            onLifecycleChange={setMapLifecycle}
-          />
-          {mapDataError && (
-            <div className="map-unavailable" role="alert">
-              <strong>{mapDataError}</strong>
-              <button className="secondary" onClick={() => void refreshMapData()} type="button">
-                Retry
-              </button>
-            </div>
-          )}
-          <MapLayersControl onChange={setMapType} value={mapType} />
-          <OpenCoverageMap
-            active={tool === 'coverage' || tool === 'packets'}
-            apartmentComplexes={coverage.apartmentComplexes}
-            interactive={tool === 'coverage'}
-            legend={coverage.legend}
-            lifecycle={mapLifecycle}
-            onOpenMapSettings={() => setHeatmapSettingsOpen(true)}
-            onSelectSegment={selectCoverageSegment}
-            segments={coverage.segments}
-            selectedSegmentId={tool === 'coverage' ? selectedSegmentId : null}
-            selectionSource={coverageSelectionSource}
-            showApartmentMarkers={showApartmentMarkers}
-          />
-          <PacketProposalMap
-            active={tool === 'packets' && packetView === 'generate'}
-            lifecycle={mapLifecycle}
-            proposals={packetResult?.proposals ?? []}
-            selectedIndex={selectedPacketIndex}
-          />
-          <WorkspaceProgressMap
-            active={tool === 'progress'}
-            lifecycle={mapLifecycle}
-            workflow={progressWorkflow}
-            workspace={coverage}
-          />
-          <HeatmapSettingsOverlay
-            onClose={() => setHeatmapSettingsOpen(false)}
-            onSaved={setCoverage}
-            onShowApartmentMarkersChange={updateApartmentMarkerPreference}
-            showApartmentMarkers={showApartmentMarkers}
-            open={heatmapSettingsOpen}
-            thresholds={coverage.thresholds}
-          />
-          <div className="map-overlay-root" ref={setOverlayRoot} />
-        </section>
-        <CoverageDashboard
-          active={tool === 'coverage'}
-          onOpenPackets={() => {
-            setPacketView('generate');
-            openTool('packets');
-          }}
-          onOpenHistory={(packetId) => {
-            setReconciliationTarget({ packetId });
-            setPacketView('reconcile');
-            openTool('packets');
-          }}
-          onOpenReconciliation={() => {
-            setPacketView('reconcile');
-            openTool('packets');
-          }}
-          onSelectSegment={selectCoverageSearchResult}
-          selectedSegmentId={selectedSegmentId}
-          workspace={coverage}
-        />
-        <PacketGenerator
-          active={tool === 'packets' && packetView === 'generate'}
-          activePackets={coverage.activePackets}
-          latestBatch={coverage.latestBatch}
-          onFinalized={refreshCoverage}
-          onResultChange={setPacketResult}
-          onSelectedIndexChange={setSelectedPacketIndex}
-          onViewChange={setPacketView}
-          qualityWarnings={coverage.qualityWarnings}
-          result={packetResult}
-          selectedIndex={selectedPacketIndex}
-        />
-        <ReconciliationTool
-          active={tool === 'packets' && packetView === 'reconcile'}
-          lifecycle={mapLifecycle}
-          onChanged={refreshCoverage}
-          onTargetHandled={() => setReconciliationTarget(null)}
-          onViewChange={setPacketView}
-          target={reconciliationTarget}
-        />
-        <WorkspaceProgressPanel
-          active={tool === 'progress'}
-          churchName={coverage.churchName}
-          presentationButtonRef={presentationButtonRef}
-          workflow={progressWorkflow}
-        />
-        {regionSetup.kind === 'ready' && (
-          <TerritoryEditor
-            active={setupMap.interactive}
-            lifecycle={mapLifecycle}
-            mapVisible={setupMap.visible}
-            mapsApiKey={mapsApiKey}
-            onReturnToSetup={() => {
-              setTool('setup');
-              setSetupView('territory');
-            }}
-            onStay={() => {
-              setPendingTool(null);
-              setPendingSetupView(null);
-            }}
-            onViewChange={openSetupView}
-            overlayRoot={overlayRoot}
-            pendingLeave={pendingTool !== null || pendingSetupView !== null}
-            view={regionSetup}
-            workflow={regionSetupWorkflow}
-          />
-        )}
-        <PrintoutSettings
-          active={tool === 'setup' && setupView === 'printouts'}
-          onDirtyChange={setPrintoutDirty}
-          onDiscardAndLeave={finishSetupLeave}
-          onSaved={setPrintoutSettings}
-          onSaveAndLeave={finishSetupLeave}
-          onStay={() => {
-            setPendingTool(null);
-            setPendingSetupView(null);
-          }}
-          onViewChange={(view) => openSetupView(view as SetupView)}
-          pendingLeave={pendingTool !== null || pendingSetupView !== null}
-          settings={printoutSettings}
-        />
-        {tool === 'setup' && setupView === 'territory' && regionSetup.kind !== 'ready' && (
-          <aside className="territory-sidebar">
-            <div className="sidebar-scroll">
-              <p
-                className={regionSetup.kind === 'unavailable' ? 'field-error' : 'empty-state'}
-                role={regionSetup.kind === 'unavailable' ? 'alert' : undefined}
-              >
-                {regionSetup.kind === 'unavailable' ? regionSetup.message : 'Loading saved region…'}
-              </p>
-              {regionSetup.kind === 'unavailable' && (
-                <button
-                  onClick={() => {
-                    void regionSetupWorkflow.recover();
-                  }}
-                  type="button"
-                >
+      <FollowViewFocusContext value={followViewFocusRef}>
+        <main className="territory-workspace" ref={workspaceRef}>
+          <section className="map-panel">
+            <WorkspaceMap
+              apiKey={mapsApiKey}
+              camera={mapCamera}
+              data={mapData}
+              mapType={mapType}
+              onCameraChange={setMapCamera}
+              onLifecycleChange={setMapLifecycle}
+            />
+            {mapDataError && (
+              <div className="map-unavailable" role="alert">
+                <strong>{mapDataError}</strong>
+                <button className="secondary" onClick={() => void refreshMapData()} type="button">
                   Retry
                 </button>
-              )}
-            </div>
-          </aside>
-        )}
-      </main>
+              </div>
+            )}
+            <MapLayersControl onChange={setMapType} value={mapType} />
+            <OpenCoverageMap
+              active={tool === 'coverage' || tool === 'packets'}
+              apartmentComplexes={coverage.apartmentComplexes}
+              interactive={tool === 'coverage'}
+              legend={coverage.legend}
+              lifecycle={mapLifecycle}
+              onOpenMapSettings={() => setHeatmapSettingsOpen(true)}
+              onSelectSegment={selectCoverageSegment}
+              segments={coverage.segments}
+              selectedSegmentId={tool === 'coverage' ? selectedSegmentId : null}
+              selectionSource={coverageSelectionSource}
+              showApartmentMarkers={showApartmentMarkers}
+            />
+            <PacketProposalMap
+              active={tool === 'packets' && packetView === 'generate'}
+              lifecycle={mapLifecycle}
+              proposals={packetResult?.proposals ?? []}
+              selectedIndex={selectedPacketIndex}
+            />
+            <WorkspaceProgressMap
+              active={tool === 'progress'}
+              lifecycle={mapLifecycle}
+              workflow={progressWorkflow}
+              workspace={coverage}
+            />
+            <HeatmapSettingsOverlay
+              onClose={() => setHeatmapSettingsOpen(false)}
+              onSaved={setCoverage}
+              onShowApartmentMarkersChange={updateApartmentMarkerPreference}
+              showApartmentMarkers={showApartmentMarkers}
+              open={heatmapSettingsOpen}
+              thresholds={coverage.thresholds}
+            />
+            <div className="map-overlay-root" ref={setOverlayRoot} />
+          </section>
+          <CoverageDashboard
+            active={tool === 'coverage'}
+            onOpenPackets={() => {
+              setPacketView('generate');
+              openTool('packets');
+            }}
+            onOpenHistory={(packetId) => {
+              setReconciliationTarget({ packetId });
+              setPacketView('reconcile');
+              openTool('packets');
+            }}
+            onOpenReconciliation={() => {
+              setPacketView('reconcile');
+              openTool('packets');
+            }}
+            onSelectSegment={selectCoverageSearchResult}
+            selectedSegmentId={selectedSegmentId}
+            workspace={coverage}
+          />
+          <PacketGenerator
+            active={tool === 'packets' && packetView === 'generate'}
+            activePackets={coverage.activePackets}
+            latestBatch={coverage.latestBatch}
+            onFinalized={refreshCoverage}
+            onResultChange={setPacketResult}
+            onSelectedIndexChange={setSelectedPacketIndex}
+            onViewChange={setPacketView}
+            qualityWarnings={coverage.qualityWarnings}
+            result={packetResult}
+            selectedIndex={selectedPacketIndex}
+          />
+          <ReconciliationTool
+            active={tool === 'packets' && packetView === 'reconcile'}
+            lifecycle={mapLifecycle}
+            onChanged={refreshCoverage}
+            onTargetHandled={() => setReconciliationTarget(null)}
+            onViewChange={setPacketView}
+            target={reconciliationTarget}
+          />
+          <WorkspaceProgressPanel
+            active={tool === 'progress'}
+            churchName={coverage.churchName}
+            presentationButtonRef={presentationButtonRef}
+            workflow={progressWorkflow}
+          />
+          {regionSetup.kind === 'ready' && (
+            <TerritoryEditor
+              active={setupMap.interactive}
+              lifecycle={mapLifecycle}
+              mapVisible={setupMap.visible}
+              mapsApiKey={mapsApiKey}
+              onReturnToSetup={() => {
+                setTool('setup');
+                setSetupView('territory');
+              }}
+              onStay={staySetup}
+              onViewChange={openSetupView}
+              overlayRoot={overlayRoot}
+              pendingLeave={pendingTool !== null || pendingSetupView !== null}
+              view={regionSetup}
+              workflow={regionSetupWorkflow}
+            />
+          )}
+          <PrintoutSettings
+            active={tool === 'setup' && setupView === 'printouts'}
+            onDirtyChange={setPrintoutDirty}
+            onDiscardAndLeave={finishSetupLeave}
+            onSaved={setPrintoutSettings}
+            onSaveAndLeave={finishSetupLeave}
+            onStay={staySetup}
+            onViewChange={(view) => openSetupView(view as SetupView)}
+            pendingLeave={pendingTool !== null || pendingSetupView !== null}
+            settings={printoutSettings}
+          />
+          {tool === 'setup' && setupView === 'territory' && regionSetup.kind !== 'ready' && (
+            <aside className="territory-sidebar">
+              <div className="sidebar-scroll">
+                <p
+                  className={regionSetup.kind === 'unavailable' ? 'field-error' : 'empty-state'}
+                  role={regionSetup.kind === 'unavailable' ? 'alert' : undefined}
+                >
+                  {regionSetup.kind === 'unavailable'
+                    ? regionSetup.message
+                    : 'Loading saved region…'}
+                </p>
+                {regionSetup.kind === 'unavailable' && (
+                  <button
+                    onClick={() => {
+                      void regionSetupWorkflow.recover();
+                    }}
+                    type="button"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            </aside>
+          )}
+        </main>
+      </FollowViewFocusContext>
     </div>
   );
 }

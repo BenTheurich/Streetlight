@@ -452,13 +452,14 @@ export function createReconciliationWorkflow(options: WorkflowOptions): Reconcil
     confirmationRetry = null;
     correctionRetry = null;
     publish();
-    const completed = attempt.review.complete.length;
-    const coveredOn = recordedDate(result.value, attempt.review.complete);
+    const { complete, active, cancel } = attempt.review;
+    const coveredOn = recordedDate(result.value, complete);
     await notifyAccepted({
-      detail:
-        completed === 0
-          ? 'No missing sheets were recorded as completed.'
-          : `${completed} missing packet sheet${completed === 1 ? '' : 's'} recorded as completed${coveredOn ? ` on ${formatDate(coveredOn)}` : ''}.`,
+      detail: [
+        `${complete.length} ${complete.length === 1 ? 'packet' : 'packets'} recorded as completed${coveredOn ? ` on ${formatDate(coveredOn)}` : ''}.`,
+        `${active.length} ${active.length === 1 ? 'remains' : 'remain'} active.`,
+        ...(cancel.length > 0 ? [`${cancel.length} permanently discarded.`] : []),
+      ].join(' '),
       headline: 'Reconciliation saved',
       operation: 'confirm',
       tone: 'success',

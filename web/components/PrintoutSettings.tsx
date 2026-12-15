@@ -1,6 +1,6 @@
 'use client';
 
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useLayoutEffect, useState } from 'react';
 import { type ChurchPrintoutSettings, parseChurchPrintoutSettings } from '@/lib/settings';
 import { OperationStatus } from './OperationStatus';
 import { setupToolViews, ToolViewSwitcher } from './ToolViewSwitcher';
@@ -33,12 +33,14 @@ export function PrintoutSettings({
   const [feedback, setFeedback] = useState<{ error: boolean; message: string } | null>(null);
   const dirty = message !== settings.message || reference !== settings.reference;
 
-  useEffect(() => {
+  // Layout effects finish before the next input event. Later, the reset could overwrite a new edit,
+  // and leaving right after an edit could skip the prompt.
+  useLayoutEffect(() => {
     setMessage(settings.message);
     setReference(settings.reference);
   }, [settings]);
 
-  useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
+  useLayoutEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -46,6 +48,11 @@ export function PrintoutSettings({
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
   }, [dirty]);
+
+  // A saved message describes the save just made, not one from an earlier visit.
+  useEffect(() => {
+    if (!active) setFeedback(null);
+  }, [active]);
 
   async function saveSettings(): Promise<boolean> {
     if (!dirty || saving) return !dirty;
@@ -87,6 +94,15 @@ export function PrintoutSettings({
     setFeedback(null);
   }
 
+  const leaving = pendingLeave && active;
+  const saveStatus = feedback && (
+    <OperationStatus
+      detail={feedback.message}
+      headline={feedback.error ? 'Printout settings were not saved' : 'Printout settings saved'}
+      tone={feedback.error ? 'error' : 'success'}
+    />
+  );
+
   return (
     <aside aria-busy={saving} className="territory-sidebar tool-sidebar" hidden={!active}>
       <ToolViewSwitcher
@@ -111,6 +127,7 @@ export function PrintoutSettings({
                 if (!event.target.value) setReference('');
               }}
               placeholder="Leave blank for no church message"
+              readOnly={saving}
               rows={3}
               value={message}
             />
@@ -127,6 +144,7 @@ export function PrintoutSettings({
                 setFeedback(null);
               }}
               placeholder="Matthew 5:14"
+              readOnly={saving}
               value={reference}
             />
           </label>
@@ -147,21 +165,14 @@ export function PrintoutSettings({
           </div>
         </section>
       </div>
-      {(dirty || (pendingLeave && active)) && (
+      {(dirty || leaving || feedback) && (
         <div className="sidebar-actions printout-settings-actions">
-          {feedback && (
-            <OperationStatus
-              detail={feedback.message}
-              headline={
-                feedback.error ? 'Printout settings were not saved' : 'Printout settings saved'
-              }
-              tone={feedback.error ? 'error' : 'success'}
-            />
-          )}
-          {pendingLeave && active ? (
+          {!leaving && saveStatus}
+          {leaving ? (
             <UnsavedChangesDialog
               disabled={saving}
               onStay={onStay}
+              status={saveStatus}
               title="Save printout changes before leaving?"
             >
               <button className="secondary" disabled={saving} onClick={onStay} type="button">
@@ -187,19 +198,19 @@ export function PrintoutSettings({
                 }}
                 type="button"
               >
-                Save and continue
+                {saving ? 'Saving…' : 'Save and continue'}
               </button>
             </UnsavedChangesDialog>
-          ) : (
+          ) : dirty ? (
             <div>
               <button className="secondary" disabled={saving} onClick={cancelChanges} type="button">
                 Cancel
               </button>
               <button disabled={saving} form="printout-settings-form" type="submit">
-                {saving ? 'Saving...' : 'Save changes'}
+                {saving ? 'Saving…' : 'Save changes'}
               </button>
             </div>
-          )}
+          ) : null}
         </div>
       )}
     </aside>

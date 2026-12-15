@@ -3,7 +3,11 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { CoverageWorkspace } from '@/lib/coverage';
 import type { FinalizedBatch, ReviewedPacketGenerationResult } from '@/lib/packet-finalization';
-import { createPacketPreparation } from '@/lib/packet-preparation';
+import {
+  createPacketPreparation,
+  importWarningGuidance,
+  proposalWarningGuidance,
+} from '@/lib/packet-preparation';
 import { APARTMENTS_ENABLED } from '@/lib/product-capabilities';
 import { OperationStatus } from './OperationStatus';
 import { packetDownloadProgress } from './packet-download-progress';
@@ -36,12 +40,18 @@ export function PacketGenerator({
 }: PacketGeneratorProps) {
   const callbacks = useRef({ onFinalized, onResultChange, onSelectedIndexChange });
   callbacks.current = { onFinalized, onResultChange, onSelectedIndexChange };
+  const latestBatchId = useRef(latestBatch?.id);
+  latestBatchId.current = latestBatch?.id;
+  const batchIdBeforeFinalizing = useRef<string | undefined>(undefined);
   const [workflow] = useState(() =>
     createPacketPreparation({
       initialResult: externalResult,
       onResult: (result) => callbacks.current.onResultChange(result),
       clearSelection: () => callbacks.current.onSelectedIndexChange(null),
-      refresh: (batch) => callbacks.current.onFinalized(batch),
+      refresh: (batch) => {
+        batchIdBeforeFinalizing.current = latestBatchId.current;
+        return callbacks.current.onFinalized(batch);
+      },
     }),
   );
   const { rows, customName, result, confirming, finalized, operation, feedback } =
@@ -69,8 +79,36 @@ export function PacketGenerator({
       : null;
   const proposedHomes =
     result?.proposals.reduce((total, proposal) => total + proposal.estimatedHomes, 0) ?? 0;
-  const newestPacketCount = (finalized ?? latestBatch)?.packetCount ?? 0;
-  const downloadProgress = packetDownloadProgress(downloading, newestPacketCount, activePackets);
+  const reviewing = !finalized && (result?.proposals.length ?? 0) > 0;
+  const finalizedIsNewest = finalized !== null && latestBatch?.id === finalized.id;
+  // Until a refresh succeeds, the totals predate this batch and cannot show that no sheet is out.
+  const totalsPredateFinalized =
+    !finalizedIsNewest && latestBatch?.id === batchIdBeforeFinalizing.current;
+  // Once no sheet is out, reprinting the batch is no longer the next step.
+  const downloadIsNext = finalized !== null && (activePackets > 0 || totalsPredateFinalized);
+  const generateIsNext = !reviewing && !downloadIsNext;
+  const uncertain = operation?.kind === 'uncertain';
+
+  // The server's newest batch comes before any proposals that are still being reviewed.
+  const newestName = reviewing ? 'previous' : 'newest';
+  const target = operation?.kind === 'downloading' ? operation.target : null;
+  // Another administrator may have finalized since these totals loaded, so the newest batch's
+  // packet count is unknown.
+  const downloadCount =
+    target === 'active'
+      ? activePackets
+      : target !== null && typeof target === 'object'
+        ? ([finalized, latestBatch].find((batch) => batch?.id === target.batchId)?.packetCount ??
+          null)
+        : null;
+  const downloadProgress = packetDownloadProgress(downloading, downloadCount, newestName);
+
+  const retryTarget =
+    feedback?.operation === 'download' && feedback.tone === 'error' ? feedback.retryTarget : null;
+  const retryBatchId =
+    retryTarget && typeof retryTarget === 'object' ? retryTarget.batchId : undefined;
+  const retriesFinalized = finalized !== null && retryBatchId === finalized.id;
+  const qualityGuidance = importWarningGuidance(qualityWarnings);
 
   return (
     <aside className="territory-sidebar packet-sidebar tool-sidebar" hidden={!active}>
@@ -145,7 +183,11 @@ export function PacketGenerator({
               >
                 Add packet size
               </button>
-              <button disabled={locked} type="submit">
+              <button
+                className={generateIsNext ? undefined : 'secondary'}
+                disabled={locked}
+                type="submit"
+              >
                 {generating
                   ? 'Generating…'
                   : feedback?.operation === 'generation' && feedback.tone === 'error'
@@ -171,8 +213,9 @@ export function PacketGenerator({
           </form>
           {qualityWarnings.length > 0 && (
             <div className="import-quality-warning">
-              <strong>Tract estimates may be incomplete</strong>
-              <p>{qualityWarnings.join(' ')} You can still generate packets.</p>
+              <strong>{qualityGuidance.headline}</strong>
+              <p>{qualityGuidance.action}</p>
+              <p className="quality-source-note">{qualityGuidance.reasons}</p>
             </div>
           )}
         </section>
@@ -249,7 +292,7 @@ export function PacketGenerator({
                 );
               })}
             </div>
-            {result.warnings.map((warning) => (
+            {proposalWarningGuidance(result.warnings, !finalized).map((warning) => (
               <p className="packet-warning" key={warning}>
                 {warning}
               </p>
@@ -299,6 +342,7 @@ export function PacketGenerator({
                         Cancel
                       </button>
                       <button
+                        className={uncertain ? 'secondary' : undefined}
                         disabled={locked}
                         form={feedback?.requiresRegeneration ? 'packet-request-form' : undefined}
                         onClick={
@@ -313,7 +357,9 @@ export function PacketGenerator({
                           ? 'Finalizing…'
                           : feedback?.requiresRegeneration
                             ? 'Generate proposals again'
-                            : feedback?.operation === 'finalization' && feedback.tone === 'error'
+                            : feedback?.operation === 'finalization' &&
+                                feedback.tone === 'error' &&
+                                !uncertain
                               ? 'Try finalization again'
                               : 'Confirm finalization'}
                       </button>
@@ -347,7 +393,10 @@ export function PacketGenerator({
           </section>
         )}
       </div>
-      {(latestBatch || finalized) && (
+      {(latestBatch ||
+        finalized ||
+        operation?.kind === 'downloading' ||
+        feedback?.operation === 'download') && (
         <div aria-busy={downloadProgress.busy} className="packet-downloads">
           {operation?.kind === 'refreshing' ? (
             <OperationStatus
@@ -365,8 +414,9 @@ export function PacketGenerator({
             feedback?.operation === 'download' && (
               <OperationStatus
                 action={
-                  typeof feedback.retryTarget === 'object' ? (
+                  retryBatchId && !retriesFinalized ? (
                     <button
+                      className="secondary"
                       disabled={locked}
                       onClick={() => void workflow.retryDownload()}
                       type="button"
@@ -381,35 +431,50 @@ export function PacketGenerator({
               />
             )
           )}
-          <button disabled={locked} onClick={() => void workflow.download('newest')} type="button">
-            {downloading === 'newest'
-              ? 'Downloading…'
-              : feedback?.operation === 'download' &&
-                  feedback.tone === 'error' &&
-                  feedback.retryTarget === 'newest'
-                ? 'Try newest batch again'
-                : 'Download newest batch'}
-          </button>
-          <button
-            className="secondary"
-            disabled={locked || activePackets === 0}
-            onClick={() => void workflow.download('active')}
-            type="button"
-          >
-            {downloading === 'active'
-              ? 'Downloading…'
-              : feedback?.operation === 'download' &&
-                  feedback.tone === 'error' &&
-                  feedback.retryTarget === 'active'
-                ? `Try all active packets again (${activePackets})`
-                : `Download all active packets (${activePackets})`}
-          </button>
-          {(!finalized || activePackets !== newestPacketCount) && (
-            <p className="quality-source-note">
-              Newest batch includes any completed or discarded sheets. Active packets are the sheets
-              not yet completed or discarded.
-            </p>
+          {finalized && (
+            <button
+              className={downloadIsNext ? undefined : 'secondary'}
+              disabled={locked}
+              onClick={() => void workflow.download({ batchId: finalized.id })}
+              type="button"
+            >
+              {downloading === 'batch'
+                ? 'Downloading…'
+                : retriesFinalized
+                  ? 'Try finalized batch again'
+                  : 'Download finalized batch'}
+            </button>
           )}
+          <div className="packet-form-actions">
+            <button
+              className="secondary"
+              disabled={locked}
+              onClick={() => void workflow.download('newest')}
+              type="button"
+            >
+              {downloading === 'newest'
+                ? 'Downloading…'
+                : retryTarget === 'newest'
+                  ? `Try ${newestName} batch again`
+                  : `Download ${newestName} batch`}
+            </button>
+            <button
+              className="secondary"
+              disabled={locked || activePackets === 0}
+              onClick={() => void workflow.download('active')}
+              type="button"
+            >
+              {downloading === 'active'
+                ? 'Downloading…'
+                : retryTarget === 'active'
+                  ? `Try all active packets again (${activePackets})`
+                  : `Download all active packets (${activePackets})`}
+            </button>
+          </div>
+          <p className="quality-source-note">
+            A batch download includes its completed and discarded sheets. Active packets leave them
+            out.
+          </p>
         </div>
       )}
     </aside>

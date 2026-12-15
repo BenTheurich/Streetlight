@@ -56,6 +56,92 @@ function isProposals(value: unknown): value is ReviewedPacketGenerationResult {
   );
 }
 
+/** Short forms of the importer's saved warnings, with how each one affects tract estimates. */
+const importWarnings: {
+  pattern: RegExp;
+  short: string;
+  estimates?: 'unreliable' | 'low' | 'off';
+}[] = [
+  {
+    pattern: /^No usable address points were available for this territory\.$/,
+    short: 'No usable address points',
+    estimates: 'unreliable',
+  },
+  {
+    pattern: /^Address matching is below the (\d+)% reliability target \(([\d.]+)% matched\)\.$/,
+    short: '$2% of addresses matched (target $1%)',
+    estimates: 'low',
+  },
+  {
+    pattern: /^(\d+) residential building footprint(s?) could not be matched to a road\.$/,
+    short: '$1 building$2 unmatched',
+    estimates: 'low',
+  },
+  {
+    pattern: /^(\d+) populated road group(s?) still ha(?:s|ve) no supported street name\.$/,
+    short: '$1 unnamed road group$2',
+  },
+  {
+    pattern:
+      /^(\d+) road group(s?) ha(?:s|ve) materially different address and residential-building counts\.$/,
+    short: '$1 road group$2 with differing home counts',
+    estimates: 'off',
+  },
+];
+
+/** Summarizes import warnings for packet work. An unrecognized warning stays as written. */
+export function importWarningGuidance(warnings: string[]): {
+  action: string;
+  headline: string;
+  reasons: string;
+} {
+  const effects = new Set<'unreliable' | 'low' | 'off' | undefined>();
+  const reasons = warnings
+    .map((warning) => {
+      const known = importWarnings.find(({ pattern }) => pattern.test(warning));
+      effects.add(known?.estimates);
+      return known ? warning.replace(known.pattern, known.short) : warning;
+    })
+    .join(' · ');
+  // Without address points, every estimate rests on mapped buildings alone.
+  if (effects.has('unreliable')) {
+    return {
+      action: 'Check the number of homes before setting out tracts for these packets.',
+      headline: 'Tract estimates are unreliable and may be low.',
+      reasons,
+    };
+  }
+  const estimates = effects.has('low') ? 'low' : effects.has('off') ? 'off' : null;
+  return estimates
+    ? {
+        action: 'Allow a few extra tracts when preparing these packets.',
+        headline: `Some tract estimates may be ${estimates}.`,
+        reasons,
+      }
+    : {
+        action: 'Review each packet map before printing.',
+        headline: 'Some map data may be incomplete.',
+        reasons,
+      };
+}
+
+/** Adds the next step to the generator's cleanup warning without promising that it will work. */
+export function proposalWarningGuidance(warnings: string[], canRegenerate: boolean): string[] {
+  const missingAddress = warnings.some((warning) =>
+    warning.includes('no usable starting address was available'),
+  );
+  return warnings.map((warning) => {
+    if (warning !== 'Some overdue streets need a smaller cleanup packet.') return warning;
+    // The generator also sends this warning when a missing address is the only obstacle.
+    if (missingAddress) {
+      return 'A smaller packet size cannot fix a missing starting address, but it may reach other overdue streets.';
+    }
+    return canRegenerate
+      ? `${warning} Adding a smaller packet size and generating again may reach them.`
+      : warning;
+  });
+}
+
 function withoutFinalPeriod(message: string): string {
   return message.trim().replace(/\.+$/, '');
 }
@@ -113,10 +199,15 @@ export function createPacketPreparation(options: PacketPreparationOptions) {
     snapshot = { ...snapshot, ...changes };
     for (const listener of listeners) listener();
   }
+  /** Feedback to keep when the proposals change. A generated count no longer describes them. */
+  function currentFeedback() {
+    const { feedback } = snapshot;
+    return feedback?.operation === 'generation' && feedback.tone === 'success' ? null : feedback;
+  }
   function publishResult(result: ReviewedPacketGenerationResult | null) {
     options.onResult(result);
     options.clearSelection();
-    update({ result, confirming: false, finalized: null });
+    update({ result, confirming: false, finalized: null, feedback: currentFeedback() });
   }
   function requests() {
     return snapshot.rows.map(({ quantity, targetHomes }) => ({
@@ -301,7 +392,7 @@ export function createPacketPreparation(options: PacketPreparationOptions) {
     },
     receiveResult(result: ReviewedPacketGenerationResult | null) {
       if (snapshot.operation?.kind !== 'uncertain' && result !== snapshot.result) {
-        update({ result, confirming: false });
+        update({ result, confirming: false, feedback: currentFeedback() });
       }
     },
     updateRow(index: number, field: 'quantity' | 'targetHomes', value: string) {
