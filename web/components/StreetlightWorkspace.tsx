@@ -348,6 +348,7 @@ export function StreetlightWorkspace({
           onResultChange={setPacketResult}
           onSelectedIndexChange={setSelectedPacketIndex}
           onViewChange={setPacketView}
+          qualityWarnings={coverage.qualityWarnings}
           result={packetResult}
           selectedIndex={selectedPacketIndex}
         />

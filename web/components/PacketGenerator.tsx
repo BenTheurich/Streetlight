@@ -15,6 +15,7 @@ type PacketGeneratorProps = {
   selectedIndex: number | null;
   latestBatch: CoverageWorkspace['latestBatch'];
   activePackets: number;
+  qualityWarnings: string[];
   onFinalized: (batch: FinalizedBatch) => Promise<void>;
   onResultChange: (result: ReviewedPacketGenerationResult | null) => void;
   onSelectedIndexChange: (index: number | null) => void;
@@ -27,6 +28,7 @@ export function PacketGenerator({
   selectedIndex,
   latestBatch,
   activePackets,
+  qualityWarnings,
   onFinalized,
   onResultChange,
   onSelectedIndexChange,
@@ -167,12 +169,22 @@ export function PacketGenerator({
               )
             )}
           </form>
+          {qualityWarnings.length > 0 && (
+            <div className="import-quality-warning">
+              <strong>Tract estimates may be incomplete</strong>
+              <p>{qualityWarnings.join(' ')} You can still generate packets.</p>
+            </div>
+          )}
         </section>
         {result && (
           <section className="packet-results">
             <div className="packet-results-header">
-              <h2>Proposals</h2>
-              <span>{result.proposals.length} ready to review</span>
+              <h2>{finalized ? 'Finalized batch' : 'Proposals'}</h2>
+              <span>
+                {finalized
+                  ? `${result.proposals.length} packet${result.proposals.length === 1 ? '' : 's'}`
+                  : `${result.proposals.length} ready to review`}
+              </span>
             </div>
             <div className="packet-proposal-list">
               {result.proposals.map((proposal, index) => {
@@ -205,18 +217,20 @@ export function PacketGenerator({
                         {proposal.estimatedHomes === 1 ? '' : 's'}
                       </span>
                     </button>
-                    <button
-                      aria-label={`Delete Packet ${index + 1} proposal`}
-                      className="packet-proposal-delete"
-                      disabled={locked}
-                      onClick={() => workflow.deleteProposal(index)}
-                      title={`Delete Packet ${index + 1} proposal`}
-                      type="button"
-                    >
-                      <svg aria-hidden="true" viewBox="0 0 24 24">
-                        <path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5" />
-                      </svg>
-                    </button>
+                    {!finalized && (
+                      <button
+                        aria-label={`Delete Packet ${index + 1} proposal`}
+                        className="packet-proposal-delete"
+                        disabled={locked}
+                        onClick={() => workflow.deleteProposal(index)}
+                        title={`Delete Packet ${index + 1} proposal`}
+                        type="button"
+                      >
+                        <svg aria-hidden="true" viewBox="0 0 24 24">
+                          <path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5" />
+                        </svg>
+                      </button>
+                    )}
                     {selected && (
                       <div className="packet-card-detail">
                         <strong>
@@ -390,6 +404,12 @@ export function PacketGenerator({
                 ? `Try all active packets again (${activePackets})`
                 : `Download all active packets (${activePackets})`}
           </button>
+          {(!finalized || activePackets !== newestPacketCount) && (
+            <p className="quality-source-note">
+              Newest batch includes any completed or discarded sheets. Active packets are the sheets
+              not yet completed or discarded.
+            </p>
+          )}
         </div>
       )}
     </aside>

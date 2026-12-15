@@ -37,7 +37,7 @@ type PacketPreparationOptions = {
   clearSelection: () => void;
   refresh: (batch: FinalizedBatch) => Promise<void>;
   request?: typeof fetch;
-  savePdf?: (blob: Blob) => void;
+  savePdf?: (blob: Blob, filename: string) => void;
 };
 
 function isProposals(value: unknown): value is ReviewedPacketGenerationResult {
@@ -56,12 +56,20 @@ function isProposals(value: unknown): value is ReviewedPacketGenerationResult {
   );
 }
 
-function saveBrowserPdf(blob: Blob): void {
+function pdfFilename(response: Response): string {
+  const disposition = response.headers.get('content-disposition') ?? '';
+  return (
+    /^attachment; filename="([a-z0-9][a-z0-9._-]{0,99}\.pdf)"$/i.exec(disposition)?.[1] ??
+    'streetlight-packets.pdf'
+  );
+}
+
+function saveBrowserPdf(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   try {
     link.href = url;
-    link.download = '';
+    link.download = filename;
     document.body.append(link);
     link.click();
   } finally {
@@ -113,17 +121,16 @@ export function createPacketPreparation(options: PacketPreparationOptions) {
           typeof body?.error === 'string' ? body.error : 'Could not download the packet PDF',
         );
       }
-      savePdf(await response.blob());
-      const downloaded =
-        typeof target === 'object'
-          ? 'The finalized batch was downloaded.'
-          : target === 'newest'
-            ? 'The newest finalized batch was downloaded.'
-            : 'All active packet sheets were downloaded.';
+      savePdf(await response.blob(), pdfFilename(response));
+      // The browser does not report whether the file was saved, so describe only the request.
+      const nextStep =
+        target === 'newest'
+          ? ''
+          : ' After outreach, open Packets > Reconcile and compare the sheets that remain.';
       update({
         feedback: {
-          detail: `${downloaded}${refreshNote}`,
-          headline: 'Packet PDF ready',
+          detail: `Check your browser’s downloads, then print the sheets.${nextStep}${refreshNote}`,
+          headline: 'Packet PDF sent to your browser',
           operation: 'download',
           tone: 'success',
         },
@@ -254,7 +261,12 @@ export function createPacketPreparation(options: PacketPreparationOptions) {
       return;
     }
     const batch = outcome.value;
-    update({ finalized: batch, confirming: false, operation: { kind: 'refreshing' } });
+    update({
+      finalized: batch,
+      customName: '',
+      confirming: false,
+      operation: { kind: 'refreshing' },
+    });
     refreshNote = '';
     try {
       await options.refresh(batch);
@@ -296,7 +308,7 @@ export function createPacketPreparation(options: PacketPreparationOptions) {
       publishResult(null);
     },
     deleteProposal(index: number) {
-      if (snapshot.operation || !snapshot.result) return;
+      if (snapshot.operation || !snapshot.result || snapshot.finalized) return;
       publishResult({
         ...snapshot.result,
         proposals: snapshot.result.proposals.filter((_, proposalIndex) => proposalIndex !== index),
