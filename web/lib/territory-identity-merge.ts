@@ -3,7 +3,7 @@ import type { LineString, Position } from './territory-geometry.ts';
 
 // Overture segment IDs end in a position that shifts when a road is split differently, while
 // reservations and coverage follow the ID. Here an ID may only ever stay on the exact geometry it
-// already names. See "Street changes during a refresh" in PRODUCT.md.
+// already names. See the street data refresh rules under "Coverage model" in PRODUCT.md.
 
 export type TerritorySegmentVersion = Omit<ImportedTerritorySegment, 'activationKind'> & {
   activationKind: ImportedTerritorySegment['activationKind'] | 'manual';
@@ -38,6 +38,8 @@ const REDRAWN_ROAD = 5;
 /** Crossing, touching, or forking lines share less than this, beyond the tolerance itself. */
 const MINIMUM_RUN = 3;
 const NEGLIGIBLE_GAP = 1;
+/** Edges within 15 degrees of each other run the same way; crossing and branching roads do not. */
+const SAME_DIRECTION = Math.cos(Math.PI / 12);
 const METERS_PER_DEGREE = 111_195;
 
 type Shape = {
@@ -76,15 +78,24 @@ function boundsTouch(first: Shape, second: Shape, tolerance: number): boolean {
   );
 }
 
-/** The part of edge a-b, as fractions of it, that lies within the tolerance of edge c-d. */
+/**
+ * The part of edge a-b, as fractions of it, that lies within the tolerance of edge c-d. A parallel
+ * stretch must also run the same way and end where c-d ends, so touching roads share nothing.
+ */
 function sharedStretch(
   [a, b]: [Position, Position],
   [c, d]: [Position, Position],
   tolerance: number,
+  parallel: boolean,
 ): [number, number] | null {
   const length = Math.hypot(d[0] - c[0], d[1] - c[1]);
   if (!length) return null;
   const [ux, uy] = [(d[0] - c[0]) / length, (d[1] - c[1]) / length];
+  if (parallel) {
+    const [dx, dy] = [b[0] - a[0], b[1] - a[1]];
+    if (Math.abs(dx * ux + dy * uy) < SAME_DIRECTION * Math.hypot(dx, dy)) return null;
+  }
+  const beyond = parallel ? SAME_ROAD : tolerance;
   let [start, end] = [0, 1];
   const clip = (from: number, to: number, low: number, high: number) => {
     if (from === to) {
@@ -98,12 +109,12 @@ function sharedStretch(
   const along = ([x, y]: Position) => (x - c[0]) * ux + (y - c[1]) * uy;
   const across = ([x, y]: Position) => (y - c[1]) * ux - (x - c[0]) * uy;
   clip(across(a), across(b), -tolerance, tolerance);
-  if (end > start) clip(along(a), along(b), -tolerance, length + tolerance);
+  if (end > start) clip(along(a), along(b), -beyond, length + beyond);
   return end > start ? [start, end] : null;
 }
 
 /** Meters of this line that the other lines together run along. */
-function sharedLength(shape: Shape, others: Shape[], tolerance: number): number {
+function sharedLength(shape: Shape, others: Shape[], tolerance: number, parallel = false): number {
   const near = others.filter((other) => boundsTouch(shape, other, tolerance));
   let total = 0;
   for (let i = 1; near.length > 0 && i < shape.points.length; i++) {
@@ -111,7 +122,7 @@ function sharedLength(shape: Shape, others: Shape[], tolerance: number): number 
     const stretches: Array<[number, number]> = [];
     for (const { points } of near) {
       for (let j = 1; j < points.length; j++) {
-        const stretch = sharedStretch(edge, [points[j - 1], points[j]], tolerance);
+        const stretch = sharedStretch(edge, [points[j - 1], points[j]], tolerance, parallel);
         if (stretch) stretches.push(stretch);
       }
     }
@@ -125,14 +136,25 @@ function sharedLength(shape: Shape, others: Shape[], tolerance: number): number 
   return total;
 }
 
+/** The least a line must share with another one before both count as the same stretch of road. */
+function sameRoadRun(first: Shape, second: Shape, tolerance: number): number {
+  return Math.min(MINIMUM_RUN + 2 * tolerance, Math.min(first.length, second.length) * 0.6);
+}
+
 /** True when both lines run along the same stretch of road; crossing or touching is not enough. */
 function overlaps(first: Shape, second: Shape, tolerance = SAME_ROAD): boolean {
   if (!boundsTouch(first, second, tolerance)) return false;
   const [shorter, longer] = first.length <= second.length ? [first, second] : [second, first];
-  return (
-    sharedLength(shorter, [longer], tolerance) >=
-    Math.min(MINIMUM_RUN + 2 * tolerance, shorter.length * 0.6)
-  );
+  return sharedLength(shorter, [longer], tolerance) >= sameRoadRun(first, second, tolerance);
+}
+
+/**
+ * True when a line runs closely beside a stretch of road that no explained line runs beside. Two
+ * roads a few meters apart look the same as one shifted road, so this only shows a possible match.
+ */
+function mayReplace(road: Shape, line: Shape, explained: Shape[]): boolean {
+  const run = (lines: Shape[]) => sharedLength(road, lines, REDRAWN_ROAD, true);
+  return run([...explained, line]) - run(explained) >= sameRoadRun(road, line, REDRAWN_ROAD);
 }
 
 /** True when the other lines together run along every part of this one. */
@@ -383,9 +405,9 @@ export function mergeTerritoryImport(input: TerritoryIdentityMergeInput): {
     new TerritoryIdentityConflictError(
       'A street tied to saved outreach has an ambiguous replacement',
     );
-  // A redrawn road can also return under another source. If its homes or ends reappear on newly
-  // drawn road, keeping both would duplicate the street and choosing one would be a guess. A home
-  // moving to a road that was already there is an ordinary reassignment.
+  // A redrawn road can also return under another source. If its homes, its ends, or a stretch of its
+  // line reappear on newly drawn road, keeping both could duplicate the street and choosing one
+  // would be a guess. A home moving to a road that was already there is an ordinary reassignment.
   const separate = imported.filter((segment) => !dropped.has(segment));
   const changed =
     replaced.size === 0
@@ -405,11 +427,26 @@ export function mergeTerritoryImport(input: TerritoryIdentityMergeInput): {
       throw ambiguous();
     }
     const isHome = homeLookup([segment]);
+    const beside = nearCurrent(shape(segment));
+    const returned = nearImported(shape(segment)).filter(
+      (other) => other.sourceSegmentId === source || dropped.has(other),
+    );
     for (const other of changed) {
       if (other.sourceSegmentId === source) continue;
+      // The saved road's own pieces, and a road that already ran beside it, are accounted for. A
+      // hidden section without homes cannot be assigned, so it cannot double saved outreach.
+      const explained = () =>
+        [
+          ...returned,
+          ...beside.filter(({ sourceSegmentId }) => sourceSegmentId === other.sourceSegmentId),
+        ].map(shape);
+      const assignable = other.activationKind !== 'hidden' || other.estimatedHomes > 0;
       if (
         other.addresses.some((address) => address.number && isHome(address)) ||
-        (!importedBySource.has(source) && sharesNamedEnd(segment, other, shape))
+        (!importedBySource.has(source) && sharesNamedEnd(segment, other, shape)) ||
+        (assignable &&
+          boundsTouch(shape(segment), shape(other), REDRAWN_ROAD) &&
+          mayReplace(shape(segment), shape(other), explained()))
       ) {
         throw ambiguous();
       }
@@ -481,7 +518,16 @@ export function mergeTerritoryImport(input: TerritoryIdentityMergeInput): {
       }
       return { ...segment, id };
     }),
-    ...current.filter((segment) => kept.has(segment)),
+    // An earlier refresh may have hidden a section tied to saved outreach. Siblings that are only
+    // kept to avoid a gap stay as they were.
+    ...current
+      .filter((segment) => kept.has(segment))
+      .map(
+        (segment): TerritorySegmentVersion =>
+          segment.activationKind === 'hidden' && protectedIds.has(segment.id)
+            ? { ...segment, activationKind: 'automatic' }
+            : segment,
+      ),
   ];
 
   const nearRemaining = nearbyIndex([...fresh, ...kept], shape);

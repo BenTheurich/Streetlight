@@ -523,3 +523,94 @@ test('abnormally long source lines are compared without filling the search grid'
   const result = merge([saved, world], [world, ...halves], { protect: [saved.id, world.id] });
   assert.deepEqual(result.ids, [saved.id, world.id]);
 });
+
+const isIdentityConflict = (error: unknown) => error instanceof TerritoryIdentityConflictError;
+/** Moves a line north. One degree is about 111,195 meters. */
+const north = (coordinates: Position[], meters: number) =>
+  coordinates.map(([x, y]): Position => rounded([x, y + meters / 111_195]));
+
+test('a shifted road under a new source stops even without shared homes or ends', () => {
+  // Homes estimated from buildings leave no addresses to compare.
+  const saved = section('old', 0, [A, D]);
+  const E: Position = [D[0] + 0.01, D[1]];
+  const known = section('known', 0, [D, E]);
+  for (const [current, imported] of [
+    [[saved], [section('new', 0, north([A, D], 1))]],
+    [[saved], [section('new', 0, north([D, A], -4), { streetName: 'Renamed Road' })]],
+    // Split into pieces, or covering only part of the saved road.
+    [
+      [saved],
+      [section('new-a', 0, north([A, at(0.5)], 1)), section('new-b', 0, north([at(0.5), D], 1))],
+    ],
+    [[saved], [section('new', 0, north([at(0.4), at(0.45)], 1))]],
+    // The original source still holds one half, exactly or redrawn, but not the other.
+    [[saved], [section('old', 0, [A, at(0.5)]), section('new', 0, north([at(0.5), D], 1))]],
+    [
+      [saved],
+      [section('old', 0, north([A, at(0.5)], 1)), section('new', 0, north([at(0.5), D], 1))],
+    ],
+    // A source the region already has now runs along the saved road too.
+    [[saved, known], [section('known', 0, [...north([A, D], 1), E])]],
+  ]) {
+    assert.throws(() => merge(current, imported, { protect: [saved.id] }), isIdentityConflict);
+  }
+});
+
+test('roads near a redrawn saved road stay when they do not run along its missing part', () => {
+  const saved = section('old', 0, [A, D]);
+  const middle = at(0.5);
+  // Meters along and across the straight road A-D, from a point on it.
+  const scale = Math.cos((A[1] * Math.PI) / 180);
+  const [dx, dy] = [(D[0] - A[0]) * scale, D[1] - A[1]];
+  const length = Math.hypot(dx, dy);
+  const from = ([x, y]: Position, along: number, across: number): Position => [
+    x + (along * dx - across * dy) / length / 111_195 / scale,
+    y + (along * dy + across * dx) / length / 111_195,
+  ];
+  const short = { streetName: 'Short Road' };
+  for (const neighbor of [
+    section('cross', 0, [from(middle, 0, -50), from(middle, 0, 50)]),
+    section('skew', 0, [from(middle, -50, -30), from(middle, 50, 30)]),
+    section('fork', 0, [middle, from(middle, 50, 30)]),
+    section('stub', 0, [middle, from(middle, 0, 6)]),
+    section('continuation', 0, [D, from(D, 6, 0)], short),
+    section('parallel', 0, [from(A, 0, 8), from(D, 0, 8)]),
+  ]) {
+    const result = merge([saved], [neighbor], { protect: [saved.id] });
+    assert.deepEqual(result.segments, [neighbor, saved], neighbor.sourceSegmentId);
+  }
+  // The saved road is still there under its own source, so a new road beside it is separate.
+  const redrawn = section('old', 0, north([A, D], 1));
+  const beside = section('beside', 0, [from(A, 0, -3), from(D, 0, -3)]);
+  assert.deepEqual(merge([saved], [redrawn, beside], { protect: [saved.id] }).segments, [
+    beside,
+    saved,
+  ]);
+  // A road that already ran beside the saved one is not its replacement when redrawn.
+  const moved = section('beside', 0, [from(A, 0, -3.5), from(D, 0, -3.5)]);
+  assert.deepEqual(merge([saved, beside], [moved], { protect: [saved.id] }).segments, [
+    moved,
+    saved,
+  ]);
+  // A hidden section without homes is never assigned, so it cannot double saved outreach.
+  const path = section('path', 0, north([A, D], 1), {
+    activationKind: 'hidden',
+    estimatedHomes: 0,
+  });
+  assert.deepEqual(merge([saved], [path], { protect: [saved.id] }).segments, [path, saved]);
+});
+
+test('a kept section that an earlier refresh hid becomes available again', () => {
+  const hidden = { activationKind: 'hidden' } as const;
+  const halves = [section('s', 0, [A, at(0.4)], hidden), section('s', 1, [at(0.4), D], hidden)];
+  const saved = section('s', 0, [A, D], hidden);
+  const split = merge([saved], halves, { protect: [saved.id], archived: [saved] });
+  assert.deepEqual(split.segments, [{ ...saved, activationKind: 'automatic' }]);
+
+  // A merge keeps the hidden sibling that closes the gap, but does not activate it.
+  const merged = merge(halves, [saved], { protect: ['overture:s:0'] });
+  assert.deepEqual(merged.segments, [{ ...halves[0], activationKind: 'automatic' }, halves[1]]);
+
+  const manual = section('s', 0, [A, D], { activationKind: 'manual' });
+  assert.deepEqual(merge([manual], halves, { protect: [manual.id] }).segments, [manual]);
+});
