@@ -3,6 +3,7 @@ import re
 import sys
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import date, datetime, timezone
+from http.client import IncompleteRead
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1818,6 +1819,11 @@ class ImportCompletenessTest(TestCase):
         result = normalize_features(roads, addresses)
 
         self.assertEqual(result["segments"][0]["activationKind"], "hidden")
+        self.assertEqual(result["segments"][0]["estimatedHomes"], 4)
+        self.assertEqual(
+            [item["street"] for item in result["segments"][0]["addresses"]],
+            ["Main Rd", "Main Road", "Main Road"],
+        )
         self.assertEqual(result["quality"]["assignedAddresses"], 4)
         self.assertEqual(result["quality"]["populatedUnnamedRoads"], 1)
 
@@ -2595,17 +2601,18 @@ class ImportBoundaryTest(TestCase):
             ],
         )
         self.assertEqual(
-            connection.calls[:6],
+            connection.calls[:7],
             [
+                ("SET GLOBAL allow_persistent_secrets=false", None),
                 ("INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs", None),
-                ("SET s3_region='us-west-2'", None),
-                ("SET s3_access_key_id=''", None),
-                ("SET s3_secret_access_key=''", None),
-                ("SET s3_session_token=''", None),
-                ("SET http_timeout=30", None),
+                ("SET GLOBAL s3_region='us-west-2'", None),
+                ("SET GLOBAL s3_access_key_id=''", None),
+                ("SET GLOBAL s3_secret_access_key=''", None),
+                ("SET GLOBAL s3_session_token=''", None),
+                ("SET GLOBAL http_timeout=30", None),
             ],
         )
-        bbox_calls = connection.calls[6:]
+        bbox_calls = connection.calls[7:]
         for sql, parameters in bbox_calls:
             self.assertIn(f"release/{TEST_RELEASE}/", sql)
             self.assertIn("bbox.xmin <= ?", sql)
@@ -2625,7 +2632,7 @@ class ImportBoundaryTest(TestCase):
         self.assertNotIn("sources", road_sql)
         self.assertNotIn("ORDER BY id", road_sql)
         address_sql = bbox_calls[1][0]
-        self.assertIn("theme=addresses/type=*/*", address_sql)
+        self.assertIn("theme=addresses/type=address/*", address_sql)
         self.assertIn("SELECT id, number", address_sql)
         self.assertIn("street", address_sql)
         self.assertIn("number", address_sql)
@@ -2701,6 +2708,40 @@ class ImportBoundaryTest(TestCase):
 
         self.assertEqual(offsets, [0, 2])
         self.assertEqual([item["id"] for item in result], ["one", "two", "3"])
+
+    def test_fema_download_skips_malformed_features(self):
+        ring = [[0, 0], [1, 0], [1, 1], [0, 0]]
+        polygon = {"type": "Polygon", "coordinates": [ring]}
+
+        def feature(geometry=polygon, **properties):
+            return {"properties": {"BUILD_ID": "bad", **properties}, "geometry": geometry}
+
+        features = [
+            None,
+            {"properties": None, "geometry": polygon},
+            feature(BUILD_ID=None),
+            feature(BUILD_ID=" "),
+            feature(BUILD_ID=["bad"]),
+            feature(None),
+            feature({"type": ["Polygon"], "coordinates": [ring]}),
+            feature({"type": "Polygon", "coordinates": None}),
+            feature({"type": "Polygon", "coordinates": [[]]}),
+            feature({"type": "Polygon", "coordinates": [ring[:3]]}),
+            feature({"type": "Polygon", "coordinates": [[[0, 0, 5], *ring[1:]]]}),
+            feature({"type": "MultiPolygon", "coordinates": [[[[0, None]]]]}),
+            feature(BUILD_ID="good", SOURCE=7, PROD_DATE="soon", IMAGE_DATE=1e30),
+        ]
+        body = json.dumps({"features": features}).encode()
+
+        result = download_fema_features(
+            0, 0, 1, open_url=lambda *_args, **_kwargs: BytesIO(body)
+        )
+
+        self.assertEqual([item["id"] for item in result], ["good"])
+        self.assertIsNone(result[0]["properties"]["SOURCE"])
+        self.assertIsNone(importer_module._iso_date("soon"))
+        self.assertIsNone(importer_module._iso_date("2026-01-01"))
+        self.assertIsNone(importer_module._iso_date(1e30))
 
     def test_cli_parses_arguments_and_prints_one_json_object(self):
         output = StringIO()
@@ -2781,38 +2822,58 @@ class ImportBoundaryTest(TestCase):
         self.assertIn("STREETLIGHT_STAGE:preparing", diagnostics.getvalue())
 
     def test_cli_uses_overture_only_when_fema_service_is_unavailable(self):
-        output = StringIO()
-        diagnostics = StringIO()
+        def respond(payload):
+            return lambda *_args, **_kwargs: BytesIO(json.dumps(payload).encode())
 
-        with redirect_stdout(output), redirect_stderr(diagnostics):
-            main(
-                [
-                    "--longitude",
-                    "-117.1274",
-                    "--latitude",
-                    "33.5107",
-                    "--radius-miles",
-                    "1",
-                ],
-                download=lambda *_: (
-                    [],
-                    [],
-                    [building("building-1", "house", box(0, 0))],
-                    [],
-                ),
-                download_fema=lambda *_: (_ for _ in ()).throw(
-                    OSError("service unavailable")
-                ),
-                select=select_test_source,
-            )
-
-        parsed = json.loads(output.getvalue())
-        self.assertEqual(parsed["buildingMode"], "overture_only")
-        self.assertEqual(
-            [(item["source"], item["sourceId"]) for item in parsed["mapBuildings"]],
-            [("overture", "building-1")],
-        )
-        self.assertIn("FEMA USA Structures unavailable", diagnostics.getvalue())
+        cases = {
+            "connection": (Mock(side_effect=OSError("secret text")), "OSError"),
+            "status": (
+                Mock(side_effect=HTTPError("url", 503, "secret text", {}, None)),
+                "HTTP 503",
+            ),
+            "truncated": (
+                Mock(side_effect=IncompleteRead(b"secret text")),
+                "IncompleteRead",
+            ),
+            "not JSON": (lambda *_args, **_kwargs: BytesIO(b"secret text"), "JSONDecodeError"),
+            "not an object": (respond(["secret text"]), "ValueError"),
+            "null features": (respond({"features": None}), "ValueError"),
+            "service error": (
+                respond({"error": {"message": "secret text"}, "features": []}),
+                "ValueError",
+            ),
+        }
+        for name, (open_url, detail) in cases.items():
+            output, diagnostics = StringIO(), StringIO()
+            with (
+                self.subTest(name),
+                redirect_stdout(output),
+                redirect_stderr(diagnostics),
+            ):
+                status = main(
+                    ["--longitude", "0", "--latitude", "0", "--radius-miles", "1"],
+                    download=lambda *_: (
+                        [],
+                        [],
+                        [building("building-1", "house", box(0, 0))],
+                        [],
+                    ),
+                    download_fema=lambda *args: download_fema_features(
+                        *args, open_url=open_url
+                    ),
+                    select=select_test_source,
+                )
+                self.assertEqual(status, 0)
+                parsed = json.loads(output.getvalue())
+                self.assertEqual(parsed["buildingMode"], "overture_only")
+                self.assertEqual(
+                    [(item["source"], item["sourceId"]) for item in parsed["mapBuildings"]],
+                    [("overture", "building-1")],
+                )
+                self.assertIn(
+                    f"FEMA USA Structures unavailable: {detail}\n", diagnostics.getvalue()
+                )
+                self.assertNotIn("secret text", diagnostics.getvalue())
 
     def test_cli_rejects_nonpositive_radius_before_downloading(self):
         with redirect_stderr(StringIO()):
@@ -3006,11 +3067,40 @@ class SourceSelectionTest(TestCase):
             {"rel": "child", "href": 1},
             {"rel": "child", "href": f"https://example.com/{self.NEW}/catalog.json"},
             {"rel": "next", "href": f"{STAC_URL}/{self.NEW}/catalog.json"},
+            {"rel": "child", "href": f"//example.com/{self.NEW}/catalog.json"},
+            {"rel": "child", "href": f"{STAC_URL}/./{self.NEW}/catalog.json"},
+            {"rel": "child", "href": f"../{self.NEW}/catalog.json"},
+            {"rel": "child", "href": f"./{self.NEW}/catalog.json?x"},
         ]
 
         source, _ = self.select(self.both(), catalog=catalog)
 
         self.assertEqual(source.release, self.OLD)
+
+    def test_accepts_documented_relative_release_links_on_the_trusted_host(self):
+        catalog = stac_catalog(self.OLD)
+        catalog["links"].append({"rel": "child", "href": f"./{self.NEW}/catalog.json"})
+
+        source, _ = self.select(self.both(), catalog=catalog)
+
+        self.assertEqual(source.release, self.NEW)
+        self.assertEqual(self.stac.requests[1], f"{STAC_URL}/{self.NEW}/catalog.json")
+
+    def test_rejects_releases_older_than_the_typescript_boundary_accepts(self):
+        older = "2026-10-20.9"
+        _, skipped = self.select(
+            {
+                self.NEW: stac_release(self.NEW, "3.0.0"),
+                self.OLD: stac_release(self.OLD),
+                older: stac_release(older),
+            }
+        )
+        self.assertEqual(len(skipped), 1)
+
+        with self.assertRaises(SourceError) as raised:
+            self.select({older: stac_release(older)})
+        self.assertEqual(raised.exception.kind, "unavailable")
+        self.assertEqual(self.stac.requests, [f"{STAC_URL}/catalog.json"])
 
     def test_falls_back_only_from_incompatible_or_missing_releases(self):
         segment = importer_module.SEGMENT_DATASET
@@ -3082,7 +3172,7 @@ class SourceSelectionTest(TestCase):
         self.assertEqual(raised.exception.kind, "transient")
 
     def test_bounds_fallback_and_metadata(self):
-        releases = [f"2026-0{month}-18.0" for month in range(1, 7)]
+        releases = [f"2027-0{month}-18.0" for month in range(1, 7)]
         with self.assertRaises(SourceError) as raised:
             self.select({item: stac_release(item, "1.9.0") for item in releases})
         self.assertEqual(raised.exception.kind, "incompatible")

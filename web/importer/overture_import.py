@@ -42,6 +42,8 @@ FEMA_PAGE_SIZE = 2000
 MAX_SEGMENT_HOMES = 100
 OVERTURE_STAC_URL = "https://stac.overturemaps.org"
 OVERTURE_DATA_URL = "s3://overturemaps-us-west-2/release"
+# Keep in step with OLDEST_IMPORT_RELEASE_DATE in web/lib/overture-import.ts.
+OLDEST_IMPORT_RELEASE_DATE = date(2026, 10, 21)
 OVERTURE_RETENTION_DAYS = 60
 OVERTURE_RELEASE_WARNING_DAYS = 45
 MAX_RELEASE_CANDIDATES = 3
@@ -75,7 +77,7 @@ SCHEMA_VERSION_PATTERN = re.compile(
 )
 
 SEGMENT_DATASET = "theme=transportation/type=segment/*"
-ADDRESS_DATASET = "theme=addresses/type=*/*"
+ADDRESS_DATASET = "theme=addresses/type=address/*"
 BUILDING_DATASET = "theme=buildings/type=building/*"
 LAND_USE_DATASET = "theme=base/type=land_use/*"
 _TEXT = {"VARCHAR"}
@@ -950,9 +952,13 @@ def _nearby_feature(point, feature_index):
 def _iso_date(value):
     if value is None:
         return None
-    if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value / 1000, timezone.utc).isoformat()
-    return value if isinstance(value, str) else None
+    try:
+        if isinstance(value, (int, float)):
+            return datetime.fromtimestamp(value / 1000, timezone.utc).isoformat()
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    return parsed.isoformat() if parsed.tzinfo else None
 
 
 def select_map_buildings(
@@ -1851,8 +1857,9 @@ def _normalize_sources(roads, addresses, buildings=None, apartment_areas=None):
                     "coordinates": segment["coordinates"],
                 },
                 "estimatedHomes": segment["address_count"],
+                # A blank street still counts as a home but is not a usable address.
                 "addresses": sorted(
-                    segment["addresses"],
+                    (item for item in segment["addresses"] if item["street"].strip()),
                     key=lambda item: (
                         item["street"].casefold(),
                         item["number"] is None,
@@ -2263,12 +2270,16 @@ def _overture_connection(connection=None):
 
     connection = duckdb.connect()
     try:
+        # Stored secrets must be disabled before httpfs loads them.
+        connection.execute("SET GLOBAL allow_persistent_secrets=false")
         connection.execute("INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs")
-        connection.execute("SET s3_region='us-west-2'")
-        connection.execute("SET s3_access_key_id=''")
-        connection.execute("SET s3_secret_access_key=''")
-        connection.execute("SET s3_session_token=''")
-        connection.execute("SET http_timeout=30")
+        # httpfs copies AWS_* variables into global settings. A plain SET is local to
+        # this connection, so cursors would still use those credentials and region.
+        connection.execute("SET GLOBAL s3_region='us-west-2'")
+        connection.execute("SET GLOBAL s3_access_key_id=''")
+        connection.execute("SET GLOBAL s3_secret_access_key=''")
+        connection.execute("SET GLOBAL s3_session_token=''")
+        connection.execute("SET GLOBAL http_timeout=30")
         yield connection
     finally:
         connection.close()
@@ -2442,7 +2453,7 @@ def _release_date(release):
 
 
 def _published_releases(catalog):
-    """Return valid release IDs, newest first; catalog links are never followed."""
+    """Return supported release IDs, newest first; catalog links are never followed."""
     links = catalog.get("links")
     if not isinstance(links, list):
         raise SourceError("incompatible", "catalog.json: release links are missing")
@@ -2453,16 +2464,24 @@ def _published_releases(catalog):
         href = link.get("href")
         if not isinstance(href, str):
             continue
-        release = href.removeprefix(f"{OVERTURE_STAC_URL}/").removesuffix(
-            "/catalog.json"
+        # Overture publishes absolute links and documents relative ones.
+        release = (
+            href.removeprefix(f"{OVERTURE_STAC_URL}/")
+            .removeprefix("./")
+            .removesuffix("/catalog.json")
         )
-        if (
-            href == f"{OVERTURE_STAC_URL}/{release}/catalog.json"
-            and _release_date(release) is not None
-        ):
+        if href not in {
+            f"{OVERTURE_STAC_URL}/{release}/catalog.json",
+            f"./{release}/catalog.json",
+        }:
+            continue
+        released = _release_date(release)
+        if released is not None and released >= OLDEST_IMPORT_RELEASE_DATE:
             releases.add(release)
     if not releases:
-        raise SourceError("unavailable", "catalog.json: no valid releases are listed")
+        raise SourceError(
+            "unavailable", "catalog.json: no supported releases are listed"
+        )
     return sorted(
         releases,
         key=lambda release: (_release_date(release), int(release.split(".")[1])),
@@ -2637,6 +2656,64 @@ def check_source(select=select_source, today=None):
     return 1 if at_risk else 0
 
 
+def _is_area_geometry(geometry):
+    """Accept only the closed, in-range 2D polygons that the TypeScript boundary does."""
+    if not isinstance(geometry, dict):
+        return False
+    coordinates = geometry.get("coordinates")
+    polygons = {"Polygon": [coordinates], "MultiPolygon": coordinates}.get(
+        str(geometry.get("type"))
+    )
+
+    def is_position(point):
+        return (
+            isinstance(point, list)
+            and len(point) == 2
+            and all(type(value) in (int, float) for value in point)
+            and -180 <= point[0] <= 180
+            and -90 <= point[1] <= 90
+        )
+
+    return (
+        isinstance(polygons, list)
+        and bool(polygons)
+        and all(
+            isinstance(polygon, list)
+            and bool(polygon)
+            and all(
+                isinstance(ring, list)
+                and len(ring) >= 4
+                and all(map(is_position, ring))
+                and ring[0] == ring[-1]
+                for ring in polygon
+            )
+            for polygon in polygons
+        )
+    )
+
+
+def _fema_feature(feature):
+    """Return a usable structure, or None for one that is incomplete or malformed."""
+    if not isinstance(feature, dict):
+        return None
+    properties = feature.get("properties")
+    geometry = feature.get("geometry")
+    if not isinstance(properties, dict) or not _is_area_geometry(geometry):
+        return None
+    source_id = properties.get("BUILD_ID")
+    if not isinstance(source_id, (str, int)) or not source_id or not str(source_id).strip():
+        return None
+    source = properties.get("SOURCE")
+    return {
+        "id": str(source_id),
+        "geometry": {"type": geometry["type"], "coordinates": geometry["coordinates"]},
+        "properties": {
+            **properties,
+            "SOURCE": source if isinstance(source, str) else None,
+        },
+    }
+
+
 def download_fema_features(
     longitude: float,
     latitude: float,
@@ -2671,19 +2748,10 @@ def download_fema_features(
         )
         with open_url(request, timeout=30) as response:
             payload = json.loads(response.read())
-        if payload.get("error"):
-            raise RuntimeError(f"FEMA USA Structures query failed: {payload['error']}")
-        page = payload.get("features", [])
-        result.extend(
-            {
-                "id": str(feature["properties"]["BUILD_ID"]),
-                "geometry": feature["geometry"],
-                "properties": feature["properties"],
-            }
-            for feature in page
-            if feature.get("geometry")
-            and feature.get("properties", {}).get("BUILD_ID")
-        )
+        page = payload.get("features") if isinstance(payload, dict) else None
+        if not isinstance(page, list) or payload.get("error"):
+            raise ValueError("FEMA USA Structures returned an unusable response")
+        result.extend(item for item in map(_fema_feature, page) if item is not None)
         if len(page) < FEMA_PAGE_SIZE:
             return result
         offset += FEMA_PAGE_SIZE
@@ -2752,8 +2820,12 @@ def main(
                 return 1
             try:
                 fema_buildings = fema_download.result()
-            except (OSError, TimeoutError, ValueError, RuntimeError) as error:
-                print(f"FEMA USA Structures unavailable: {error}", file=sys.stderr)
+            except Exception as error:
+                # FEMA is optional, so no failure of its service may stop the import.
+                print(
+                    _source_error(error, "FEMA USA Structures unavailable"),
+                    file=sys.stderr,
+                )
                 fema_buildings = []
         _report_stage("matching")
         map_buildings = select_map_buildings(
