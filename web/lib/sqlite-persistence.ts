@@ -2,6 +2,9 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+// Ride out a backup's lock on the source. The wait is synchronous, so it must stay bounded.
+const BUSY_TIMEOUT_MS = 5_000;
+
 export function workspaceDatabaseFilename(filename?: string): string {
   return (
     filename ??
@@ -13,7 +16,7 @@ export function workspaceDatabaseFilename(filename?: string): string {
 export function openSqliteDatabase(filename?: string): DatabaseSync {
   const resolved = workspaceDatabaseFilename(filename);
   if (resolved !== ':memory:') mkdirSync(path.dirname(resolved), { recursive: true });
-  const database = new DatabaseSync(resolved);
+  const database = new DatabaseSync(resolved, { timeout: BUSY_TIMEOUT_MS });
   database.exec('PRAGMA foreign_keys = ON');
   return database;
 }

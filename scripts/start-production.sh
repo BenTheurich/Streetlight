@@ -18,5 +18,7 @@ if [ "${STREETLIGHT_TRUST_CLOUDFLARE:-}" != "1" ]; then
   exit 1
 fi
 
+# A replaced or empty volume is still a valid mount. Never let migration create a blank database.
+node db/production-database.mjs check "$STREETLIGHT_DATABASE_PATH"
 node db/migrate.mjs
 exec node node_modules/next/dist/bin/next start --hostname 0.0.0.0 --port "${PORT:-3000}"

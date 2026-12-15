@@ -7,13 +7,19 @@ import {
   saveCoverageThresholds,
 } from '../../../lib/coverage-persistence.ts';
 import { applyMvpCapabilities } from '../../../lib/product-capabilities.ts';
+import { logRouteFailure } from '../../../lib/route-diagnostics.ts';
 
 function json(body: unknown, status = 200): Response {
   return Response.json(body, { status });
 }
 
 export function getCoverage(): Response {
-  return json(applyMvpCapabilities(getCoverageWorkspace()));
+  try {
+    return json(applyMvpCapabilities(getCoverageWorkspace()));
+  } catch (error) {
+    logRouteFailure('coverage_read', error);
+    return json({ error: 'Could not load coverage' }, 500);
+  }
 }
 
 export async function correctCoverage(request: Request): Promise<Response> {
@@ -35,7 +41,8 @@ export async function correctCoverage(request: Request): Promise<Response> {
   let workspace: ReturnType<typeof getCoverageWorkspace>;
   try {
     workspace = applyMvpCapabilities(getCoverageWorkspace());
-  } catch {
+  } catch (error) {
+    logRouteFailure('coverage_correction', error);
     return withAccountActivity(json({ error: 'Invalid correction request' }, 400), {
       targetId,
       outcome: 'failed',
@@ -66,6 +73,7 @@ export async function correctCoverage(request: Request): Promise<Response> {
       'Packet-managed coverage must be corrected in Reconcile packets',
       'Coverage event is already void',
     ].includes(message);
+    if (!rejected) logRouteFailure('coverage_correction', error);
     return withAccountActivity(
       message === 'Coverage event not found'
         ? json({ error: message }, 404)
@@ -91,7 +99,8 @@ export async function updateCoverageRanges(request: Request): Promise<Response> 
   }
   try {
     return json(applyMvpCapabilities(saveCoverageThresholds(thresholds)));
-  } catch {
+  } catch (error) {
+    logRouteFailure('coverage_settings', error);
     return withAccountActivity(json({ error: 'Invalid heatmap ranges' }, 400), {
       outcome: 'failed',
     });

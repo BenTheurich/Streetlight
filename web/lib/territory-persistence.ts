@@ -11,6 +11,7 @@ import {
   pointInsideTerritoryBoundary,
   territoryBoundary,
 } from './territory-geometry.ts';
+import { mergeTerritoryImport, type TerritorySegmentVersion } from './territory-identity-merge.ts';
 import type { TerritoryImportMetadata } from './territory-import.ts';
 import {
   type ApartmentEvidence,
@@ -325,10 +326,110 @@ type PersistTerritoryOptions = {
 
 export class TerritoryImportActiveError extends Error {}
 
+function mergeImportedSegments(
+  database: DatabaseSync,
+  imported: ImportedTerritoryInput,
+  activatedIds: ReadonlySet<string>,
+  excludedIds: ReadonlySet<string>,
+  generation: number,
+): ReturnType<typeof mergeTerritoryImport> {
+  const addresses = new Map<string, TerritorySegmentVersion['addresses']>();
+  for (const row of database
+    .prepare(
+      `SELECT s.import_segment_id, a.house_number, a.street, a.locality, a.postcode,
+        a.longitude, a.latitude
+      FROM street_segments s
+      JOIN segment_addresses a ON a.street_segment_id = s.id
+      WHERE s.territory_id = ? AND s.church_id = ? AND s.is_current = 1
+      ORDER BY a.id`,
+    )
+    .all(workspaceTerritoryId(), workspaceChurchId()) as Array<{
+    import_segment_id: string;
+    house_number: string | null;
+    street: string;
+    locality: string | null;
+    postcode: string | null;
+    longitude: number;
+    latitude: number;
+  }>) {
+    const segmentAddresses = addresses.get(row.import_segment_id) ?? [];
+    segmentAddresses.push({
+      number: row.house_number,
+      street: row.street,
+      locality: row.locality,
+      postcode: row.postcode,
+      position: [row.longitude, row.latitude],
+    });
+    addresses.set(row.import_segment_id, segmentAddresses);
+  }
+  const current = (
+    database
+      .prepare(
+        `SELECT import_segment_id AS id, source_segment_id, road_group_id, road_class,
+          street_name, geometry_geojson, estimated_homes, activation_kind, manually_excluded
+        FROM street_segments
+        WHERE territory_id = ? AND church_id = ? AND is_current = 1
+        ORDER BY import_segment_id`,
+      )
+      .all(workspaceTerritoryId(), workspaceChurchId()) as SegmentRow[]
+  ).map(
+    (row): TerritorySegmentVersion => ({
+      id: row.id,
+      sourceSegmentId: row.source_segment_id ?? row.id,
+      roadGroupId: row.road_group_id,
+      roadClass: row.road_class,
+      streetName: row.street_name,
+      geometry: parseGeometry<LineString>(row.geometry_geojson),
+      estimatedHomes: row.estimated_homes,
+      activationKind: row.activation_kind,
+      addresses: addresses.get(row.id) ?? [],
+    }),
+  );
+  // Every generation counts: packets and coverage keep pointing at the row they were recorded on.
+  const linked = database
+    .prepare(
+      `SELECT import_segment_id AS id, source_segment_id, geometry_geojson
+      FROM street_segments s
+      WHERE s.territory_id = ? AND s.church_id = ? AND (
+        EXISTS (
+          SELECT 1 FROM coverage_events ce
+          WHERE ce.church_id = s.church_id AND ce.street_segment_id = s.id
+        )
+        OR s.id IN (
+          SELECT ps.street_segment_id
+          FROM packet_segments ps
+          JOIN packets p ON p.id = ps.packet_id AND p.church_id = ps.church_id
+          WHERE ps.church_id = ? AND p.status IN ('active', 'completed')
+        )
+      )
+      ORDER BY s.import_generation, s.id`,
+    )
+    .all(workspaceTerritoryId(), workspaceChurchId(), workspaceChurchId()) as Array<
+    Pick<SegmentRow, 'id' | 'source_segment_id' | 'geometry_geojson'>
+  >;
+  const protectedIds = new Set([
+    ...linked.map(({ id }) => id),
+    ...current.filter(({ activationKind }) => activationKind === 'manual').map(({ id }) => id),
+    ...activatedIds,
+  ]);
+  return mergeTerritoryImport({
+    current,
+    imported: imported.segments,
+    protectedIds,
+    excludedIds,
+    archived: linked.map((row) => ({
+      id: row.id,
+      sourceSegmentId: row.source_segment_id ?? row.id,
+      geometry: parseGeometry<LineString>(row.geometry_geojson),
+    })),
+    generation,
+  });
+}
+
 function persistTerritoryDraft(draft: TerritoryDraftInput, options: PersistTerritoryOptions): void {
   const database = openSqliteDatabase(options.filename);
   const activatedSegmentIds = new Set(draft.activatedSegmentIds);
-  const excludedSegmentIds = new Set(draft.excludedSegmentIds ?? []);
+  let excludedSegmentIds = new Set(draft.excludedSegmentIds ?? []);
   database.exec('BEGIN IMMEDIATE');
   try {
     if (
@@ -375,81 +476,6 @@ function persistTerritoryDraft(draft: TerritoryDraftInput, options: PersistTerri
             AND grouping_confirmed = 1`,
         )
         .all(workspaceTerritoryId(), workspaceChurchId()) as ApartmentRow[];
-      const excludedGeometryById = new Map(
-        (
-          database
-            .prepare(
-              `SELECT import_segment_id, geometry_geojson
-              FROM street_segments
-              WHERE territory_id = ? AND church_id = ? AND is_current = 1`,
-            )
-            .all(workspaceTerritoryId(), workspaceChurchId()) as Array<{
-            import_segment_id: string;
-            geometry_geojson: string;
-          }>
-        )
-          .filter((row) => excludedSegmentIds.has(row.import_segment_id))
-          .map((row) => [row.import_segment_id, row.geometry_geojson]),
-      );
-      excludedSegmentIds.clear();
-      const manualRows = database
-        .prepare(
-          `SELECT import_segment_id, source_segment_id, road_group_id, road_class, street_name,
-            geometry_geojson, estimated_homes
-          FROM street_segments
-          WHERE territory_id = ? AND church_id = ? AND is_current = 1
-            AND activation_kind = 'manual'`,
-        )
-        .all(workspaceTerritoryId(), workspaceChurchId()) as Array<
-        SegmentRow & { import_segment_id: string }
-      >;
-      const manualAddresses = new Map<
-        string,
-        Array<{
-          house_number: string | null;
-          street: string;
-          locality: string | null;
-          postcode: string | null;
-          longitude: number;
-          latitude: number;
-        }>
-      >();
-      for (const row of database
-        .prepare(
-          `SELECT s.import_segment_id, a.house_number, a.street, a.locality, a.postcode,
-            a.longitude, a.latitude
-          FROM street_segments s
-          JOIN segment_addresses a ON a.street_segment_id = s.id
-          WHERE s.territory_id = ? AND s.church_id = ? AND s.is_current = 1
-            AND s.activation_kind = 'manual'
-          ORDER BY a.id`,
-        )
-        .all(workspaceTerritoryId(), workspaceChurchId()) as Array<{
-        import_segment_id: string;
-        house_number: string | null;
-        street: string;
-        locality: string | null;
-        postcode: string | null;
-        longitude: number;
-        latitude: number;
-      }>) {
-        const addresses = manualAddresses.get(row.import_segment_id) ?? [];
-        addresses.push(row);
-        manualAddresses.set(row.import_segment_id, addresses);
-      }
-      const manuallyActivatedSources = new Set(
-        manualRows
-          .map((row) => row.source_segment_id)
-          .filter((sourceId): sourceId is string => sourceId !== null),
-      );
-      const importedSourceIds = new Set(
-        options.imported.segments.map((segment) => segment.sourceSegmentId),
-      );
-      for (const segment of options.imported.segments) {
-        if (manuallyActivatedSources.has(segment.sourceSegmentId)) {
-          activatedSegmentIds.add(segment.id);
-        }
-      }
       const generation =
         (
           database
@@ -463,6 +489,14 @@ function persistTerritoryDraft(draft: TerritoryDraftInput, options: PersistTerri
             'import_generation'
           >
         ).import_generation + 1;
+      const merged = mergeImportedSegments(
+        database,
+        options.imported,
+        activatedSegmentIds,
+        excludedSegmentIds,
+        generation,
+      );
+      excludedSegmentIds = merged.excludedIds;
       database
         .prepare(
           `UPDATE street_segments
@@ -489,8 +523,7 @@ function persistTerritoryDraft(draft: TerritoryDraftInput, options: PersistTerri
           (street_segment_id, house_number, street, locality, postcode, longitude, latitude)
         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       );
-      for (const segment of options.imported.segments) {
-        const geometry = JSON.stringify(segment.geometry);
+      for (const segment of merged.segments) {
         const physicalId = `${workspaceTerritoryId()}:${segment.id}@${generation}`;
         insertSegment.run(
           physicalId,
@@ -501,7 +534,7 @@ function persistTerritoryDraft(draft: TerritoryDraftInput, options: PersistTerri
           segment.roadGroupId,
           segment.roadClass,
           segment.streetName,
-          geometry,
+          JSON.stringify(segment.geometry),
           segment.estimatedHomes,
           segment.activationKind,
           generation,
@@ -516,9 +549,6 @@ function persistTerritoryDraft(draft: TerritoryDraftInput, options: PersistTerri
             address.position[0],
             address.position[1],
           );
-        }
-        if (excludedGeometryById.get(segment.id) === geometry) {
-          excludedSegmentIds.add(segment.id);
         }
       }
       const insertApartment = database.prepare(
@@ -613,41 +643,6 @@ function persistTerritoryDraft(draft: TerritoryDraftInput, options: PersistTerri
           building.fema?.productDate ?? null,
           building.fema?.imageDate ?? null,
         );
-      }
-      for (const segment of manualRows) {
-        if (segment.source_segment_id && importedSourceIds.has(segment.source_segment_id)) {
-          continue;
-        }
-        const physicalId = `${workspaceTerritoryId()}:${segment.import_segment_id}@${generation}`;
-        insertSegment.run(
-          physicalId,
-          workspaceChurchId(),
-          workspaceTerritoryId(),
-          segment.import_segment_id,
-          segment.source_segment_id,
-          segment.road_group_id,
-          segment.road_class,
-          segment.street_name,
-          segment.geometry_geojson,
-          segment.estimated_homes,
-          'manual',
-          generation,
-        );
-        for (const address of manualAddresses.get(segment.import_segment_id) ?? []) {
-          insertAddress.run(
-            physicalId,
-            address.house_number,
-            address.street,
-            address.locality,
-            address.postcode,
-            address.longitude,
-            address.latitude,
-          );
-        }
-        activatedSegmentIds.add(segment.import_segment_id);
-        if (excludedGeometryById.get(segment.import_segment_id) === segment.geometry_geojson) {
-          excludedSegmentIds.add(segment.import_segment_id);
-        }
       }
       database
         .prepare(

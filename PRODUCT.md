@@ -4,7 +4,7 @@
 
 Status: approved founder direction  
 Approved: 2026-07-27
-Updated: 2026-10-05
+Updated: 2026-12-15
 
 ## Platform
 
@@ -268,6 +268,19 @@ disabled at the product boundary documented in
   Segment exclusion and restoration follow Region Setup's explicit Save and Cancel model.
 - A saved segment exclusion survives later imports while the exact imported segment still exists.
   A materially changed or replacement segment does not inherit the exclusion.
+- Ben approved keeping saved outreach in place during street data refreshes on December 15, 2026.
+  A packet assignment or coverage record always stays on the exact street section it was recorded
+  for:
+  - An unchanged section takes the refreshed homes and addresses and keeps its assignments,
+    coverage, and exclusion, even when the source numbers its sections differently.
+  - When a split, merge, or redrawn road would move an active or completed packet's assignment, a
+    coverage record, or an administrator's activation, Streetlight keeps the affected saved
+    sections with their addresses and estimates. It also keeps any neighboring saved sections
+    needed to avoid a gap or a duplicate street. Every other street uses the refreshed data.
+  - A section tied to saved outreach stays on the map if the source no longer contains it.
+  - Activations and exclusions never spread to other sections of the same road.
+  - If Streetlight cannot tell whether a redrawn street replaces one tied to saved outreach, that
+    refresh fails and the saved region stays unchanged. Streetlight never guesses from similarity.
 - Drawing roads, changing road geometry, deactivating an active segment, and correcting home
   counts are outside the first release.
 - Completing a street packet records a coverage event for every included segment. Reconciliation
@@ -285,8 +298,15 @@ Boundary distance is limited to one through five miles.
 
 A territory save reuses imported streets and addresses whenever the proposed region's enclosing
 square fits inside the saved import footprint. It imports again only when the proposed footprint
-extends beyond stored geography or the pinned source-data contract requires an upgrade. Ordinary
-exclusion, activation, exact-segment, boundary-shape, and contained boundary changes do not import.
+extends beyond stored geography or the source-data contract requires an upgrade. A newer Overture
+release alone does not start an import. Ordinary exclusion, activation, exact-segment,
+boundary-shape, and contained boundary changes do not import.
+
+Ben approved automatic source selection on December 15, 2026. Each import selects the newest
+published Overture release that passes compatibility checks: its schema version is 2.x, and the
+street, address, building, and land-use data all provide the fields and types the importer reads.
+That import uses the selected release throughout and records it with the saved region. A
+newly compatible release may be used before its geographic benchmark review.
 
 An import-required save creates one persisted background job for the church and returns control to
 the administrator immediately. An established church may keep using its prior saved region in
@@ -296,14 +316,15 @@ the imported region atomically. Failure or interruption leaves the prior region 
 unchanged and allows a retry. Typical one-to-two-mile imports target about two minutes under ordinary
 network conditions; Streetlight does not promise that time for every region or provider response.
 
-Streetlight benchmarks its pinned Overture release and deterministic normalizer against varied
-fixed US test territories. A holdout is high confidence at 95% address assignment, 99% road
+Streetlight benchmarks Overture releases and its deterministic normalizer against varied fixed US
+test territories. This geographic review is separate from automatic source selection and does not
+gate it. A holdout is high confidence at 95% address assignment, 99% road
 representation, 98% correct road names, 90% segment-count accuracy, and zero severe outliers. It is
 usable with warnings at 90% address assignment, 99% road representation, 90% correct road names,
 85% segment-count accuracy, and no more than 3% severe outliers. Thresholds are inclusive, and the
 severe-outlier percentage uses evaluated segments as its denominator.
 
-The pinned global pipeline is acceptable for the pilot when every fixed holdout is at least usable
+The global pipeline is acceptable for the pilot when every fixed holdout is at least usable
 with warnings. High confidence remains the improvement target. A region that does not meet the
   high-confidence thresholds shows a persistent warning with concrete reasons in Setup and
 Packets, but the administrator may continue without another confirmation modal. The

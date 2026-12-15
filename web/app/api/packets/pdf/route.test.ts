@@ -84,7 +84,8 @@ function counts(filename: string): number[] {
   }
 }
 
-test('PDF selection failures recover only after retrying the same batch or scope', async () => {
+test('PDF selection failures recover only after retrying the same batch or scope', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
   await withDatabase(async (filename) => {
     const provider: FounderIdentityAdapter = {
       async listMemberships() {
@@ -169,6 +170,14 @@ test('PDF selection failures recover only after retrying the same batch or scope
         assert.ok((await readIssue())?.resolvedAt);
         assert.deepEqual(counts(filename), before);
       }
+      assert.deepEqual(
+        log.mock.calls.map((call) => call.arguments),
+        [
+          ['{"event":"route_failure","operation":"pdf_preparation","category":"unexpected"}'],
+          ['{"event":"route_failure","operation":"pdf_preparation","category":"unexpected"}'],
+          ['{"event":"route_failure","operation":"pdf_preparation","category":"unexpected"}'],
+        ],
+      );
     } finally {
       database.close();
     }
@@ -193,7 +202,8 @@ test('GET downloads the selected packet scope without database mutation', async 
   });
 });
 
-test('GET rejects invalid or empty download scopes', async () => {
+test('GET rejects invalid or empty download scopes', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
   await withDatabase(async (filename) => {
     const invalid = await GET(
       new Request('http://streetlight.local/api/packets/pdf?scope=everything'),
@@ -208,10 +218,12 @@ test('GET rejects invalid or empty download scopes', async () => {
       renderMaps,
     });
     assert.equal(empty.status, 404);
+    assert.equal(log.mock.callCount(), 0);
   });
 });
 
-test('GET reports an open-map render failure without returning a partial PDF', async () => {
+test('GET reports an open-map render failure without returning a partial PDF', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
   await withDatabase(async () => {
     const response = await GET(
       new Request('http://streetlight.local/api/packets/pdf?scope=newest'),
@@ -223,10 +235,15 @@ test('GET reports an open-map render failure without returning a partial PDF', a
     );
     assert.equal(response.status, 502);
     assert.deepEqual(await response.json(), { error: 'Could not render packet maps' });
+    assert.deepEqual(
+      log.mock.calls.map((call) => call.arguments),
+      [['{"event":"route_failure","operation":"pdf_preparation","category":"map_rendering"}']],
+    );
   });
 });
 
-test('a batch download and retry retain the requested batch after another batch is finalized', async () => {
+test('a batch download and retry retain the requested batch after another batch is finalized', async (t) => {
+  t.mock.method(console, 'error', () => {});
   await withDatabase(async (filename) => {
     const database = openDatabase(filename);
     database.exec(`

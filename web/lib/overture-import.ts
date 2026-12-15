@@ -1,17 +1,41 @@
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import path from 'node:path';
 import type { LineString, Polygon, Position } from './territory-geometry.ts';
-import { OVERTURE_RELEASE } from './territory-import.ts';
+import { isOvertureReleaseSince } from './territory-import.ts';
 
 const IMPORT_REQUEST_TOLERANCE = 1e-9;
 const IMPORT_TIMEOUT_MS = 15 * 60_000;
 const IMPORT_STAGE_PREFIX = 'STREETLIGHT_STAGE:';
+const IMPORT_SOURCE_PREFIX = 'STREETLIGHT_SOURCE:';
+const IMPORT_ERROR_PREFIX = 'STREETLIGHT_ERROR:';
+const OLDEST_IMPORT_RELEASE_DATE = '2026-10-21';
 
 export type OvertureImportStage =
   | 'downloading_streets'
   | 'downloading_buildings'
   | 'matching'
   | 'preparing';
+
+export type OvertureImportSource = { release: string; schemaVersion: string };
+
+export type OvertureImportErrorCode =
+  | 'transient'
+  | 'incompatible'
+  | 'unavailable'
+  | 'timeout'
+  | 'start_failed'
+  | 'invalid_output'
+  | 'unknown';
+
+export class OvertureImportError extends Error {
+  readonly code: OvertureImportErrorCode;
+
+  constructor(code: OvertureImportErrorCode, message: string) {
+    super(message);
+    this.name = 'OvertureImportError';
+    this.code = code;
+  }
+}
 
 export type ImportedSegmentAddress = {
   number: string | null;
@@ -90,7 +114,7 @@ export type ImportedMapBuilding = {
 };
 
 export type ImportedTerritoryInput = {
-  release: typeof OVERTURE_RELEASE;
+  release: string;
   center: Position;
   radiusMiles: number;
   completedAt: string;
@@ -289,8 +313,16 @@ function isSuccessfulImportQuality(value: unknown): value is ImportQuality {
   );
 }
 
+function isSupportedSource(release: unknown, schemaVersion: unknown): boolean {
+  return (
+    isOvertureReleaseSince(release, OLDEST_IMPORT_RELEASE_DATE) &&
+    typeof schemaVersion === 'string' &&
+    /^2\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(schemaVersion)
+  );
+}
+
 function failImportOutput(): never {
-  throw new Error('Invalid Overture import output');
+  throw new OvertureImportError('invalid_output', 'Invalid Overture import output');
 }
 
 export function buildImporterArguments(center: Position, radiusMiles: number): string[] {
@@ -329,9 +361,10 @@ export function parseOvertureImportOutput(stdout: string): ImportedTerritoryInpu
       'quality',
       'radiusMiles',
       'release',
+      'schemaVersion',
       'segments',
     ]) ||
-    value.release !== OVERTURE_RELEASE ||
+    !isSupportedSource(value.release, value.schemaVersion) ||
     !isGeographicPosition(value.center) ||
     !Number.isFinite(value.radiusMiles) ||
     (value.radiusMiles as number) <= 0 ||
@@ -493,7 +526,7 @@ export function parseOvertureImportOutput(stdout: string): ImportedTerritoryInpu
   });
 
   return {
-    release: OVERTURE_RELEASE,
+    release: value.release as string,
     center: value.center,
     radiusMiles: value.radiusMiles as number,
     completedAt: value.completedAt,
@@ -523,11 +556,12 @@ function readProcess(
   child: ChildProcessWithoutNullStreams,
   timeoutMs: number,
   onStage?: (stage: OvertureImportStage) => void,
+  onSource?: (source: OvertureImportSource) => void,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     let stdout = '';
-    let stderr = '';
     let stderrLines = '';
+    let errorCode: OvertureImportErrorCode = 'unknown';
     let settled = false;
     const finish = (action: () => void) => {
       if (settled) {
@@ -540,23 +574,13 @@ function readProcess(
     const timeout = setTimeout(() => {
       finish(() => {
         child.kill();
-        reject(new Error('Overture import timed out'));
+        reject(new OvertureImportError('timeout', 'Overture import timed out'));
       });
     }, timeoutMs);
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stderr.on('data', (chunk: string) => {
-      stderr += chunk;
-      stderrLines += chunk;
-      const lines = stderrLines.split(/\r?\n/);
-      stderrLines = lines.pop() ?? '';
-      for (const line of lines) {
-        const stage = line.startsWith(IMPORT_STAGE_PREFIX)
-          ? line.slice(IMPORT_STAGE_PREFIX.length)
-          : '';
+    // Only recognized markers are used; other stderr may contain provider text or coordinates.
+    const readMarker = (line: string) => {
+      if (line.startsWith(IMPORT_STAGE_PREFIX)) {
+        const stage = line.slice(IMPORT_STAGE_PREFIX.length);
         if (
           stage === 'downloading_streets' ||
           stage === 'downloading_buildings' ||
@@ -565,17 +589,45 @@ function readProcess(
         ) {
           onStage?.(stage);
         }
+      } else if (line.startsWith(IMPORT_SOURCE_PREFIX)) {
+        const [release, schemaVersion, ...rest] = line
+          .slice(IMPORT_SOURCE_PREFIX.length)
+          .split(':');
+        if (rest.length === 0 && isSupportedSource(release, schemaVersion)) {
+          onSource?.({ release, schemaVersion });
+        }
+      } else if (line.startsWith(IMPORT_ERROR_PREFIX)) {
+        const code = line.slice(IMPORT_ERROR_PREFIX.length);
+        if (code === 'transient' || code === 'incompatible' || code === 'unavailable') {
+          errorCode = code;
+        }
+      }
+    };
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk: string) => {
+      stderrLines += chunk;
+      const lines = stderrLines.split(/\r?\n/);
+      stderrLines = lines.pop() ?? '';
+      for (const line of lines) {
+        readMarker(line);
       }
     });
-    child.on('error', (error) => {
-      finish(() => reject(error));
+    child.on('error', () => {
+      finish(() =>
+        reject(new OvertureImportError('start_failed', 'Overture importer could not start')),
+      );
     });
     child.on('close', (code) => {
       finish(() => {
+        readMarker(stderrLines);
         if (code === 0) {
           resolve(stdout);
         } else {
-          reject(new Error(stderr.trim() || `Overture importer exited with code ${code}`));
+          reject(new OvertureImportError(errorCode, `Overture importer exited with code ${code}`));
         }
       });
     });
@@ -588,14 +640,17 @@ export async function readImporterProcess(
   radiusMiles: number,
   timeoutMs = IMPORT_TIMEOUT_MS,
   onStage?: (stage: OvertureImportStage) => void,
+  onSource?: (source: OvertureImportSource) => void,
 ): Promise<ImportedTerritoryInput> {
-  const imported = parseOvertureImportOutput(await readProcess(child, timeoutMs, onStage));
+  const imported = parseOvertureImportOutput(
+    await readProcess(child, timeoutMs, onStage, onSource),
+  );
   if (
     Math.abs(imported.center[0] - center[0]) > IMPORT_REQUEST_TOLERANCE ||
     Math.abs(imported.center[1] - center[1]) > IMPORT_REQUEST_TOLERANCE ||
     Math.abs(imported.radiusMiles - radiusMiles) > IMPORT_REQUEST_TOLERANCE
   ) {
-    throw new Error('Overture import request mismatch');
+    throw new OvertureImportError('invalid_output', 'Overture import request mismatch');
   }
   return imported;
 }
@@ -604,6 +659,7 @@ export function runOvertureImport(
   center: Position,
   radiusMiles: number,
   onStage?: (stage: OvertureImportStage) => void,
+  onSource?: (source: OvertureImportSource) => void,
 ): Promise<ImportedTerritoryInput> {
   const executable = process.env.STREETLIGHT_PYTHON ?? 'python';
   const script = path.join(process.cwd(), 'importer', 'overture_import.py');
@@ -612,5 +668,5 @@ export function runOvertureImport(
     script,
     ...buildImporterArguments(center, radiusMiles),
   ]);
-  return readImporterProcess(child, center, radiusMiles, IMPORT_TIMEOUT_MS, onStage);
+  return readImporterProcess(child, center, radiusMiles, IMPORT_TIMEOUT_MS, onStage, onSource);
 }

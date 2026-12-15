@@ -38,20 +38,25 @@ const batch: FinalizedBatch = {
   packets: [{ ...proposal, id: 'packet-a', code: 'A-001' }],
 };
 
+const pdfResponse = (headers: Record<string, string> = {}) =>
+  new Response('pdf', { headers: { 'content-type': 'application/pdf', ...headers } });
+
 function setup(request: typeof fetch, refresh = async (_batch: FinalizedBatch) => {}) {
   const published: unknown[] = [];
   const saved: Blob[] = [];
+  const filenames: string[] = [];
   const workflow = createPacketPreparation({
     initialResult: proposals,
     request,
     refresh,
     onResult: (value) => published.push(value),
     clearSelection: () => {},
-    savePdf: (blob) => {
+    savePdf: (blob, filename) => {
       saved.push(blob);
+      filenames.push(filename);
     },
   });
-  return { workflow, published, saved };
+  return { workflow, published, saved, filenames };
 }
 
 test('finalization, refresh failure, failed PDF and retry preserve the finalized batch identity', async () => {
@@ -67,7 +72,7 @@ test('finalization, refresh failure, failed PDF and retry preserve the finalized
       }
       if (pdfFails)
         return Response.json({ error: 'Could not render packet maps' }, { status: 502 });
-      return new Response('pdf', { headers: { 'content-type': 'application/pdf' } });
+      return pdfResponse();
     },
     async () => {
       throw new Error('Coverage refresh failed');
@@ -132,7 +137,7 @@ test('the workflow locks synchronously throughout finalization, refresh and PDF 
   const { workflow } = setup(
     async (url) => {
       urls.push(String(url));
-      return String(url).endsWith('/finalize') ? Response.json(batch) : new Response('pdf');
+      return String(url).endsWith('/finalize') ? Response.json(batch) : pdfResponse();
     },
     () => refresh,
   );
@@ -188,4 +193,134 @@ test('parent proposal echoes preserve the review and region changes retain saved
   assert.equal(workflow.getSnapshot().result, null);
   assert.equal(workflow.getSnapshot().finalized?.id, batch.id);
   assert.deepEqual(workflow.getSnapshot().feedback?.retryTarget, { batchId: batch.id });
+});
+
+test('a finalized batch is read-only and its custom name cannot carry into the next batch', async () => {
+  const names: unknown[] = [];
+  const { workflow } = setup(async (url, init) => {
+    if (String(url).endsWith('/finalize')) {
+      names.push(JSON.parse(String(init?.body)).customName);
+      return Response.json(batch);
+    }
+    return String(url) === '/api/packet-proposals' ? Response.json(proposals) : pdfResponse();
+  });
+  workflow.setName('Easter outreach');
+  await workflow.finalize();
+  assert.equal(workflow.getSnapshot().customName, '');
+  workflow.deleteProposal(0);
+  assert.equal(workflow.getSnapshot().finalized?.id, batch.id);
+  assert.equal(workflow.getSnapshot().result?.proposals.length, 1);
+  await workflow.generate();
+  assert.equal(workflow.getSnapshot().finalized, null);
+  await workflow.finalize();
+  assert.deepEqual(names, ['Easter outreach', null]);
+});
+
+test('a custom name survives a rejected finalization', async () => {
+  const { workflow } = setup(async () =>
+    Response.json({ error: 'Generate proposals again' }, { status: 409 }),
+  );
+  workflow.setName('Easter outreach');
+  await workflow.finalize();
+  assert.equal(workflow.getSnapshot().customName, 'Easter outreach');
+});
+
+test('download feedback describes a browser request and gives the reconciliation step only for outgoing sheets', async () => {
+  const { workflow } = setup(async () => pdfResponse());
+  for (const target of ['newest', 'active', { batchId: batch.id }] as const) {
+    await workflow.download(target);
+    const { detail, headline } = workflow.getSnapshot().feedback ?? {};
+    assert.equal(headline, 'Packet PDF sent to your browser');
+    assert.doesNotMatch(detail ?? '', /downloaded/);
+    assert.equal(
+      detail?.includes('open Packets > Reconcile and compare the sheets that remain'),
+      target !== 'newest',
+    );
+  }
+});
+
+test('downloads use the server filename only when it is a plain PDF name', async () => {
+  const dispositions = [
+    'attachment; filename="streetlight-batch.pdf"',
+    'attachment; filename="../escape.pdf"',
+    'attachment; filename="packets.pdf.exe"',
+    null,
+  ];
+  const { workflow, filenames } = setup(async () => {
+    const disposition = dispositions[filenames.length];
+    return pdfResponse(disposition ? { 'content-disposition': disposition } : {});
+  });
+  for (const _ of dispositions) await workflow.download('newest');
+  assert.deepEqual(filenames, [
+    'streetlight-batch.pdf',
+    'streetlight-packets.pdf',
+    'streetlight-packets.pdf',
+    'streetlight-packets.pdf',
+  ]);
+});
+
+const proxyPage = (status: number) =>
+  new Response('<html>Bad gateway</html>', { status, headers: { 'content-type': 'text/html' } });
+
+test('failed generation gives a readable reason and describes what is actually preserved', async () => {
+  const unreachable = 'Could not reach Streetlight. Check your connection and try again.';
+  const failures: [() => Promise<Response>, string][] = [
+    [() => Promise.reject(new TypeError('Failed to fetch')), unreachable],
+    [async () => proxyPage(502), 'Could not generate packet proposals.'],
+    [async () => proxyPage(200), 'Could not generate packet proposals.'],
+    [
+      async () => Response.json({ error: 'Complete Region Setup first.' }, { status: 403 }),
+      'Complete Region Setup first.',
+    ],
+  ];
+  for (const [fail, reason] of failures) {
+    const { workflow } = setup(async (url) => {
+      if (String(url) === '/api/packet-proposals') return fail();
+      return String(url).endsWith('/finalize') ? Response.json(batch) : pdfResponse();
+    });
+    const detail = () => workflow.getSnapshot().feedback?.detail;
+    await workflow.generate();
+    assert.equal(detail(), `${reason} Your previous proposals are still ready to review.`);
+    await workflow.finalize();
+    await workflow.generate();
+    assert.equal(detail(), `${reason} Your finalized batch is still saved.`);
+    assert.equal(workflow.getSnapshot().finalized?.id, batch.id);
+    workflow.updateRow(0, 'quantity', '2');
+    await workflow.generate();
+    assert.equal(detail(), `${reason} Your packet sizes are still here.`);
+  }
+});
+
+test('a download that is not a PDF is never saved and stays retryable', async () => {
+  const failures: [() => Promise<Response>, string][] = [
+    [async () => proxyPage(200), 'Could not download the packet PDF.'],
+    [async () => proxyPage(502), 'Could not download the packet PDF.'],
+    [
+      () => Promise.reject(new TypeError('Failed to fetch')),
+      'Could not reach Streetlight. Check your connection and try again.',
+    ],
+  ];
+  for (const [fail, reason] of failures) {
+    const { workflow, saved } = setup(fail);
+    await workflow.download('active');
+    const { feedback } = workflow.getSnapshot();
+    assert.equal(saved.length, 0);
+    assert.equal(feedback?.tone, 'error');
+    assert.equal(feedback?.detail, `${reason} The finalized batch is still saved.`);
+    assert.equal(feedback?.retryTarget, 'active');
+  }
+});
+
+test('a rejected finalization does not repeat the final period of the server message', async () => {
+  const { workflow } = setup(async () =>
+    Response.json(
+      { error: 'Packet proposals changed. Generate proposals again.' },
+      { status: 409 },
+    ),
+  );
+  await workflow.finalize();
+  assert.equal(
+    workflow.getSnapshot().feedback?.detail,
+    'Packet proposals changed. Generate proposals again. Your reviewed proposals are still here.',
+  );
 });

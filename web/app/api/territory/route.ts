@@ -13,8 +13,12 @@ export function getTerritory() {
 
 export async function updateTerritory(request: Request) {
   let draft: TerritoryDraftInput;
+  let base: unknown;
   try {
-    draft = parseTerritoryDraft(await request.json());
+    const body = await request.json();
+    draft = parseTerritoryDraft(body);
+    // A page that does not say which region it edited cannot be checked, so it never matches.
+    base = body.base ?? null;
   } catch (error) {
     return Response.json(
       { error: error instanceof Error ? error.message : 'Invalid region draft' },
@@ -23,7 +27,7 @@ export async function updateTerritory(request: Request) {
   }
 
   try {
-    const result = territoryImportLifecycle.save(draft);
+    const result = territoryImportLifecycle.save(draft, base);
     if (result.kind === 'importing') {
       return withAccountActivity(Response.json({ job: result.job }, { status: 202 }), {
         targetId: result.job.id,

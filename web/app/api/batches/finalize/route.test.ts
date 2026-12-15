@@ -127,7 +127,8 @@ function counts(filename: string): number[] {
   }
 }
 
-test('finalization storage failures recover only after retrying the same proposals', async () => {
+test('finalization storage failures recover only after retrying the same proposals', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
   await withDatabase(async (filename) => {
     preparePacketGraph(filename);
     const provider: FounderIdentityAdapter = {
@@ -211,6 +212,10 @@ test('finalization storage failures recover only after retrying the same proposa
         201,
       );
       assert.ok((await readIssue())?.resolvedAt);
+      assert.deepEqual(
+        log.mock.calls.map((call) => call.arguments),
+        [['{"event":"route_failure","operation":"batch_finalization","category":"database"}']],
+      );
     } finally {
       database.close();
     }

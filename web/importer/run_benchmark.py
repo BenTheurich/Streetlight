@@ -1,15 +1,19 @@
 import argparse
 import json
+import sys
 import urllib.parse
 import urllib.request
+from contextlib import redirect_stdout
 from pathlib import Path
 
 from .overture_import import (
     NormalizedImportResult,
-    OVERTURE_RELEASE,
+    SourceError,
     download_fema_features,
     download_features,
     enclosing_bbox,
+    report_source_error,
+    select_source,
     select_map_buildings,
 )
 
@@ -92,13 +96,20 @@ def download_nad_reference(longitude, latitude, radius_miles):
         offset += len(page)
 
 
-def load_sources(name, longitude, latitude, radius_miles, cache_dir=None):
+def _matches_source(payload, source):
+    return (
+        payload.get("release") == source.release
+        and payload.get("schemaVersion") == source.schema_version
+    )
+
+
+def load_sources(name, longitude, latitude, radius_miles, source, cache_dir=None):
     cache_path = Path(cache_dir, f"{name}.json") if cache_dir else None
     if cache_path and cache_path.exists():
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
         if (
             payload.get("cacheVersion") == CACHE_VERSION
-            and payload.get("release") == OVERTURE_RELEASE
+            and _matches_source(payload, source)
             and payload["center"] == [longitude, latitude]
             and payload["radiusMiles"] == radius_miles
         ):
@@ -120,7 +131,9 @@ def load_sources(name, longitude, latitude, radius_miles, cache_dir=None):
                 payload["fema"],
             )
 
-    roads, addresses, buildings = download_features(longitude, latitude, radius_miles)
+    roads, addresses, buildings = download_features(
+        longitude, latitude, radius_miles, source.release
+    )
     reference = download_nad_reference(longitude, latitude, radius_miles)
     fema = download_fema_features(longitude, latitude, radius_miles)
     if cache_path:
@@ -129,7 +142,8 @@ def load_sources(name, longitude, latitude, radius_miles, cache_dir=None):
             json.dumps(
                 {
                     "cacheVersion": CACHE_VERSION,
-                    "release": OVERTURE_RELEASE,
+                    "release": source.release,
+                    "schemaVersion": source.schema_version,
                     "center": [longitude, latitude],
                     "radiusMiles": radius_miles,
                     "roads": roads,
@@ -168,7 +182,7 @@ def audit_metrics(selected_ids, expected_ids, reviewed_ids):
     }
 
 
-def load_audit_overture(fixture, cache_dir=None):
+def load_audit_overture(fixture, source, cache_dir=None):
     longitude, latitude = fixture["center"]
     radius_miles = fixture["radiusMiles"]
     cache_path = (
@@ -178,7 +192,7 @@ def load_audit_overture(fixture, cache_dir=None):
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
         if (
             payload.get("cacheVersion") in {3, CACHE_VERSION, AUDIT_CACHE_VERSION}
-            and payload.get("release") == OVERTURE_RELEASE
+            and _matches_source(payload, source)
             and payload.get("center") == fixture["center"]
             and payload.get("radiusMiles") == radius_miles
         ):
@@ -188,6 +202,7 @@ def load_audit_overture(fixture, cache_dir=None):
         longitude,
         latitude,
         radius_miles,
+        source.release,
     )
     if cache_path:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -195,7 +210,8 @@ def load_audit_overture(fixture, cache_dir=None):
             json.dumps(
                 {
                     "cacheVersion": AUDIT_CACHE_VERSION,
-                    "release": OVERTURE_RELEASE,
+                    "release": source.release,
+                    "schemaVersion": source.schema_version,
                     "center": fixture["center"],
                     "radiusMiles": radius_miles,
                     "roads": roads,
@@ -209,7 +225,7 @@ def load_audit_overture(fixture, cache_dir=None):
     return roads, addresses, buildings
 
 
-def run_building_audit(cache_dir=None):
+def run_building_audit(source, cache_dir=None):
     fixture = json.loads(FEMA_AUDIT_PATH.read_text(encoding="utf-8"))
     candidates = fixture["candidates"]
     expected_ids = {
@@ -218,7 +234,7 @@ def run_building_audit(cache_dir=None):
     reviewed_ids = {candidate["sourceId"] for candidate in candidates}
     if len(reviewed_ids) != 50 or len(expected_ids) != 11:
         raise RuntimeError("The founder-reviewed FEMA benchmark fixture is invalid")
-    roads, addresses, buildings = load_audit_overture(fixture, cache_dir)
+    roads, addresses, buildings = load_audit_overture(fixture, source, cache_dir)
     fema = [
         {
             "id": candidate["sourceId"],
@@ -250,13 +266,14 @@ def run_building_audit(cache_dir=None):
     }
 
 
-def run_area(name, cache_dir=None):
+def run_area(name, source, cache_dir=None):
     longitude, latitude, radius_miles = AREAS[name]
     roads, addresses, buildings, reference, fema = load_sources(
         name,
         longitude,
         latitude,
         radius_miles,
+        source,
         cache_dir,
     )
     normalized = NormalizedImportResult.from_sources(roads, addresses, buildings)
@@ -288,9 +305,21 @@ def main(argv=None):
     parser.add_argument("--cache-dir")
     args = parser.parse_args(argv)
     names = AREAS if args.area == "all" else [args.area]
-    results = [run_area(name, args.cache_dir) for name in names]
-    building_audit = run_building_audit(args.cache_dir) if args.area == "all" else None
-    output = {"areas": results}
+    try:
+        with redirect_stdout(sys.stderr):
+            source, _ = select_source()
+    except SourceError as error:
+        report_source_error(error)
+        return False
+    results = [run_area(name, source, args.cache_dir) for name in names]
+    building_audit = (
+        run_building_audit(source, args.cache_dir) if args.area == "all" else None
+    )
+    output = {
+        "release": source.release,
+        "schemaVersion": source.schema_version,
+        "areas": results,
+    }
     if building_audit is not None:
         output["buildingAudit"] = building_audit
     print(json.dumps(output, indent=2, sort_keys=True))

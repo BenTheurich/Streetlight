@@ -37,7 +37,7 @@ type PacketPreparationOptions = {
   clearSelection: () => void;
   refresh: (batch: FinalizedBatch) => Promise<void>;
   request?: typeof fetch;
-  savePdf?: (blob: Blob) => void;
+  savePdf?: (blob: Blob, filename: string) => void;
 };
 
 function isProposals(value: unknown): value is ReviewedPacketGenerationResult {
@@ -56,12 +56,36 @@ function isProposals(value: unknown): value is ReviewedPacketGenerationResult {
   );
 }
 
-function saveBrowserPdf(blob: Blob): void {
+function withoutFinalPeriod(message: string): string {
+  return message.trim().replace(/\.+$/, '');
+}
+
+function responseError(body: unknown, fallback: string): Error {
+  const message =
+    body && typeof body === 'object' && 'error' in body && typeof body.error === 'string'
+      ? withoutFinalPeriod(body.error)
+      : '';
+  return new Error(message || fallback);
+}
+
+function connectionError(): never {
+  throw new Error('Could not reach Streetlight. Check your connection and try again');
+}
+
+function pdfFilename(response: Response): string {
+  const disposition = response.headers.get('content-disposition') ?? '';
+  return (
+    /^attachment; filename="([a-z0-9][a-z0-9._-]{0,99}\.pdf)"$/i.exec(disposition)?.[1] ??
+    'streetlight-packets.pdf'
+  );
+}
+
+function saveBrowserPdf(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   try {
     link.href = url;
-    link.download = '';
+    link.download = filename;
     document.body.append(link);
     link.click();
   } finally {
@@ -106,24 +130,25 @@ export function createPacketPreparation(options: PacketPreparationOptions) {
       typeof target === 'string' ? { scope: target } : { scope: 'batch', batchId: target.batchId },
     );
     try {
-      const response = await request(`/api/packets/pdf?${parameters}`);
-      if (!response.ok) {
-        const body = await response.json().catch(() => null);
-        throw new Error(
-          typeof body?.error === 'string' ? body.error : 'Could not download the packet PDF',
+      const response = await request(`/api/packets/pdf?${parameters}`).catch(connectionError);
+      // A proxy can answer 200 with an HTML page, which must not be saved as the PDF.
+      const isPdf = /^application\/pdf\b/i.test(response.headers.get('content-type') ?? '');
+      if (!response.ok || !isPdf) {
+        throw responseError(
+          await response.json().catch(() => null),
+          'Could not download the packet PDF',
         );
       }
-      savePdf(await response.blob());
-      const downloaded =
-        typeof target === 'object'
-          ? 'The finalized batch was downloaded.'
-          : target === 'newest'
-            ? 'The newest finalized batch was downloaded.'
-            : 'All active packet sheets were downloaded.';
+      savePdf(await response.blob().catch(connectionError), pdfFilename(response));
+      // The browser does not report whether the file was saved, so describe only the request.
+      const nextStep =
+        target === 'newest'
+          ? ''
+          : ' After outreach, open Packets > Reconcile and compare the sheets that remain.';
       update({
         feedback: {
-          detail: `${downloaded}${refreshNote}`,
-          headline: 'Packet PDF ready',
+          detail: `Check your browser’s downloads, then print the sheets.${nextStep}${refreshNote}`,
+          headline: 'Packet PDF sent to your browser',
           operation: 'download',
           tone: 'success',
         },
@@ -170,17 +195,10 @@ export function createPacketPreparation(options: PacketPreparationOptions) {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ requests: packetRequests }),
-      });
-      const result: unknown = await response.json();
+      }).catch(connectionError);
+      const result: unknown = await response.json().catch(() => null);
       if (!response.ok || !isProposals(result)) {
-        throw new Error(
-          result &&
-            typeof result === 'object' &&
-            'error' in result &&
-            typeof result.error === 'string'
-            ? result.error
-            : 'Could not generate packet proposals',
-        );
+        throw responseError(result, 'Could not generate packet proposals');
       }
       publishResult(result);
       refreshNote = '';
@@ -193,9 +211,14 @@ export function createPacketPreparation(options: PacketPreparationOptions) {
         },
       });
     } catch (error) {
+      const preserved = snapshot.finalized
+        ? 'Your finalized batch is still saved.'
+        : snapshot.result
+          ? 'Your previous proposals are still ready to review.'
+          : 'Your packet sizes are still here.';
       update({
         feedback: {
-          detail: `${error instanceof Error ? error.message : 'Could not generate packet proposals'}. ${snapshot.result ? 'Your previous proposals are still ready to review.' : 'Your packet sizes are still here.'}`,
+          detail: `${error instanceof Error ? error.message : 'Could not generate packet proposals'}. ${preserved}`,
           headline: 'Packet proposals could not be generated',
           operation: 'generation',
           tone: 'error',
@@ -235,7 +258,7 @@ export function createPacketPreparation(options: PacketPreparationOptions) {
         feedback:
           outcome.status === 'rejected'
             ? {
-                detail: `${outcome.message}. Your reviewed proposals are still here.`,
+                detail: `${withoutFinalPeriod(outcome.message)}. Your reviewed proposals are still here.`,
                 headline: 'Packet batch was not finalized',
                 operation: 'finalization',
                 recovery: outcome.recovery,
@@ -254,7 +277,12 @@ export function createPacketPreparation(options: PacketPreparationOptions) {
       return;
     }
     const batch = outcome.value;
-    update({ finalized: batch, confirming: false, operation: { kind: 'refreshing' } });
+    update({
+      finalized: batch,
+      customName: '',
+      confirming: false,
+      operation: { kind: 'refreshing' },
+    });
     refreshNote = '';
     try {
       await options.refresh(batch);
@@ -296,7 +324,7 @@ export function createPacketPreparation(options: PacketPreparationOptions) {
       publishResult(null);
     },
     deleteProposal(index: number) {
-      if (snapshot.operation || !snapshot.result) return;
+      if (snapshot.operation || !snapshot.result || snapshot.finalized) return;
       publishResult({
         ...snapshot.result,
         proposals: snapshot.result.proposals.filter((_, proposalIndex) => proposalIndex !== index),

@@ -84,7 +84,8 @@ function eventCount(filename: string): number {
   }
 }
 
-test('reconciliation storage failures recover only after success for the same batch or packet', async () => {
+test('reconciliation storage failures recover only after success for the same batch or packet', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
   await withDatabase(async (filename) => {
     const database = openDatabase(filename);
     const provider: FounderIdentityAdapter = {
@@ -186,6 +187,13 @@ test('reconciliation storage failures recover only after success for the same ba
         assert.equal((await mutate(request(operation.method, operation.bodies[0]))).status, 200);
         assert.ok((await readIssue())?.resolvedAt);
       }
+      assert.deepEqual(
+        log.mock.calls.map((call) => call.arguments),
+        [
+          ['{"event":"route_failure","operation":"reconciliation","category":"database"}'],
+          ['{"event":"route_failure","operation":"packet_correction","category":"database"}'],
+        ],
+      );
     } finally {
       database.close();
     }
@@ -252,6 +260,20 @@ test('reconciliation reads validate and resolve batch or packet selection withou
     assert.equal(result.batch.packets[0].id, 'route-packet');
     assert.equal('packets' in result.batches[0], false);
     assert.equal(eventCount(filename), before);
+  });
+});
+
+test('reconciliation reads log unexpected failures without error details', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  await withDatabase(async (filename) => {
+    rmSync(filename);
+    const response = GET();
+    assert.equal(response.status, 500);
+    assert.deepEqual(await response.json(), { error: 'Could not load packet reconciliation' });
+    assert.deepEqual(
+      log.mock.calls.map((call) => call.arguments),
+      [['{"event":"route_failure","operation":"reconciliation_read","category":"database"}']],
+    );
   });
 });
 

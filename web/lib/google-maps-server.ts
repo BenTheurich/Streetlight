@@ -13,6 +13,8 @@ export function getGoogleMapsServerKey(): string {
   return process.env.GOOGLE_MAPS_SERVER_API_KEY?.trim() ?? '';
 }
 
+const LOOKUP_UNAVAILABLE = 'Address lookup is unavailable right now. Please try again later.';
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -28,14 +30,19 @@ export async function geocodeAddress(
   const url = new URL('https://maps.googleapis.com/maps/api/geocode/json');
   url.searchParams.set('address', address.trim());
   url.searchParams.set('key', apiKey);
-  const response = await fetcher(url);
-  if (!response.ok) {
-    throw new Error('Could not reach Google address lookup');
+  let payload: unknown;
+  try {
+    const response = await fetcher(url);
+    payload = response.ok ? await response.json() : null;
+  } catch {
+    throw new Error(LOOKUP_UNAVAILABLE);
   }
-
-  const payload: unknown = await response.json();
-  if (!isRecord(payload) || payload.status !== 'OK' || !Array.isArray(payload.results)) {
+  if (isRecord(payload) && payload.status === 'ZERO_RESULTS') {
     throw new Error('Could not resolve that church address');
+  }
+  // Every other status (quota, denied key, provider error) says nothing about the address.
+  if (!isRecord(payload) || payload.status !== 'OK' || !Array.isArray(payload.results)) {
+    throw new Error(LOOKUP_UNAVAILABLE);
   }
   const first = payload.results[0];
   if (
@@ -46,7 +53,7 @@ export async function geocodeAddress(
     typeof first.geometry.location.lat !== 'number' ||
     typeof first.geometry.location.lng !== 'number'
   ) {
-    throw new Error('Google returned an invalid address result');
+    throw new Error(LOOKUP_UNAVAILABLE);
   }
   return {
     formattedAddress: first.formatted_address,

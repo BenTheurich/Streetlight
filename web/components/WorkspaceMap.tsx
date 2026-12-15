@@ -98,6 +98,8 @@ export function WorkspaceMap({
         creationCameraRef.current = creationCamera;
         const map = new MapLibre({
           attributionControl: false,
+          // Printing reads the canvas after compositing, which otherwise clears it to transparent.
+          canvasContextAttributes: { preserveDrawingBuffer: true },
           center: creationCamera.center,
           container: openElementRef.current,
           style: buildWorkspaceMapStyle(

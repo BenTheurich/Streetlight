@@ -270,11 +270,7 @@ export function CoverageDashboard({
               active packet
               {workspace.activePackets === 1 ? '' : 's'} awaiting reconciliation
             </strong>
-            <p>
-              {workspace.latestBatch
-                ? workspace.latestBatch.name.replace(/, \d{1,2}:\d{2} [AP]M$/, '')
-                : 'Check which printed sheets are still on the table.'}
-            </p>
+            <p>Check which printed sheets are still on the table.</p>
             <button onClick={onOpenReconciliation} type="button">
               Reconcile packets
             </button>

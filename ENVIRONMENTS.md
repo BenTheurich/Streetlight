@@ -35,17 +35,107 @@ python -m pip install -r web/importer/requirements.txt
 
 Overture import requires network access to its public S3 data but no API key. Streetlight
 explicitly uses anonymous access and does not reuse ambient AWS credentials.
-The importer pins `2026-10-21.0` in Python and TypeScript. Overture keeps public data for
-[at most 60 days](https://docs.overturemaps.org/release-calendar/#data-retention-policy), so
-review the pin with each monthly release. Before changing it, compare the upstream schema,
-exercise all four production projections against the new Parquet data, update the shared
-process fixture and release-specific source notices, and run the fixed geographic benchmarks
-with fresh Overture inputs. Keep the prior notices for saved older geography. A pin change does
-not refresh church data on startup; the next import-required explicit save uses the new release.
-See [October release validation](docs/benchmarks/2026-10-31-overture-release.md).
+See [Overture releases](#overture-releases) for source selection, checks, and upgrades.
+
 On Windows, point `STREETLIGHT_PYTHON` at the prepared importer environment when the Microsoft Store
 Python alias is unusable. If DuckDB reports a certificate verification error, point
 `SSL_CERT_FILE` at a trusted local CA bundle such as Git for Windows' `ca-bundle.crt`.
+
+## Overture releases
+
+The importer selects a release for each import; no release is pinned. It reads the public
+[release catalog](https://stac.overturemaps.org/catalog.json) and tries up to three releases,
+newest first. A release is usable when:
+
+- its own metadata names the same release and a 2.x schema version; and
+- roads, addresses, buildings, and land use each have a file whose consumed columns have supported
+  types and can be read by the production query.
+
+If a release is missing or incompatible, the importer warns and tries the next one. A network,
+timeout, or provider error stops the import instead, so a brief outage cannot choose older
+geography. This check proves that the data can be read. It does not measure geographic quality.
+
+Overture keeps public data for
+[at most 60 days](https://docs.overturemaps.org/release-calendar/#data-retention-policy), normally
+two monthly releases. An image built from commit `696e295` still requests only `2026-10-21.0`, so
+its new imports will fail once Overture removes that release, expected around December 20, 2026.
+
+### Check the source
+
+From the repository root, with the importer dependency installed:
+
+```powershell
+python -m web.importer.overture_import --check-source
+```
+
+The check uses anonymous public reads. It starts no import and opens no database. It prints the
+selected release, schema version, age, and approximate retention date, then exits 0 for `OK` or 1
+for `AT RISK`. DuckDB may download extensions into the user's home directory. For a deployment, run
+the check in a [disposable container](DEPLOYMENT.md#4-check-the-map-source-with-the-new-image), not
+in the production one.
+
+| Result | Meaning | Action |
+|---|---|---|
+| `WARNING: newer release incompatible` | Imports use an older release because the newest failed a metadata, schema, or query check | Follow [support a new schema](#support-a-new-schema) before the fallback release expires |
+| `WARNING: newer release unavailable` | The catalog lists a release whose metadata or files are missing | Rerun later. If it persists, check Overture's release notes |
+| Selected release is at least 45 days old | No newer usable release was found and at most about 15 days of retention remain | Check the [release calendar](https://docs.overturemaps.org/release-calendar/) and any skipped-release warnings |
+| No release selected (`transient`) | A network, timeout, or provider error stopped the check | Rerun. If it persists, check network access and certificates |
+| No release selected (`unavailable` or `incompatible`) | New imports cannot run | Keep saved regions as they are and fix the importer before retrying |
+
+### GitHub check
+
+[`overture-source.yml`](.github/workflows/overture-source.yml) runs the same command on a GitHub
+runner with a 10-minute limit. It uses no Streetlight secrets and never contacts the application or
+its database. An `AT RISK` result fails the run.
+
+- Manual: choose **Run workflow** under **Actions > Overture source check**.
+- Weekly: Thursdays at 15:17 UTC, only when the repository Actions variable
+  `STREETLIGHT_OVERTURE_CHECKS` is exactly `true`. Otherwise the scheduled job is skipped. Setting
+  the variable needs Ben's approval.
+
+The workflow sends no messages itself. GitHub may still notify a user about runs according to their
+[notification settings](https://docs.github.com/en/actions/concepts/workflows-and-actions/notifications-for-workflow-runs).
+GitHub also disables scheduled workflows in a public repository after 60 days without repository
+activity, so an absent run is not a passing check.
+
+### Saved releases
+
+Each successful import stores its release with the geographic generation. A newer Overture release
+does not refresh saved regions, at startup or on save. The next import-required save uses the
+release selected then. Saved geography from `2026-08-19` or later stays reusable when its normalizer
+version, quality record, and footprint still satisfy the import rules. The server log records the
+job ID, release, and schema version selected for each import.
+
+### Review each monthly release
+
+1. Run the source check and read the release notes for changes to the four datasets.
+2. Run the fixed geographic benchmarks with a new cache directory named for the release:
+
+   ```powershell
+   python -m web.importer.run_benchmark --area all --cache-dir tmp/benchmark-YYYY-MM-DD
+   ```
+
+   The benchmark selects its release the same way an import does. Confirm the `release` and
+   `schemaVersion` in its output. Caches from another release or schema version are ignored.
+3. Compare the results with the thresholds in [PRODUCT.md](PRODUCT.md) and record them in
+   `docs/benchmarks/`. Investigate any holdout below the usable floor; do not change thresholds to
+   fit a release. [October release validation](docs/benchmarks/2026-10-31-overture-release.md) is an
+   example.
+4. Update the source notices. In the
+   [attribution file history](https://github.com/OvertureMaps/docs/commits/main/docs/_generated_attribution.mdx),
+   find that month's attribution update and add its commit permalink to `web/public/map-data.html`.
+   Add any new supplier of roads, addresses, buildings, or land use to the page's summary. Keep the
+   older links for saved geography.
+
+Imports can select a release before this review is finished. Until its permalink is added, the
+credits page directs readers to Overture's current attribution page and the same file history.
+
+### Support a new schema
+
+The importer and the TypeScript boundary accept only schema 2.x, from release `2026-10-21` onward at
+the TypeScript boundary. For another major version, compare the upstream schema changelogs with
+`CONSUMED_TYPES` and the four production queries. Update both version checks, the shared process
+fixture, and their tests, then complete the monthly review. Do not widen the version check alone.
 
 ## WorkOS staging setup
 

@@ -63,7 +63,8 @@ function thresholdRequest(body: unknown): Request {
   });
 }
 
-test('coverage writes record trusted activity and failures while reads remain untracked', async () => {
+test('coverage writes record trusted activity and failures while reads remain untracked', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
   await withDatabase(async (filename) => {
     const loadSession = async () => ({
       user: { id: 'user_coverage', email: 'coverage@example.test' },
@@ -134,6 +135,13 @@ test('coverage writes record trusted activity and failures while reads remain un
       );
       assert.equal(rows[1].target_id, eventId);
       assert.equal(rows[5].target_id, eventId);
+      assert.deepEqual(
+        log.mock.calls.map((call) => call.arguments),
+        [
+          ['{"event":"route_failure","operation":"coverage_settings","category":"database"}'],
+          ['{"event":"route_failure","operation":"coverage_correction","category":"database"}'],
+        ],
+      );
       assert.doesNotMatch(
         JSON.stringify(rows),
         /Synthetic storage failure|coveredOn|yellowAfterDays/,
@@ -144,7 +152,8 @@ test('coverage writes record trusted activity and failures while reads remain un
   });
 });
 
-test('coverage workspace read failures retain their target and recover only after its retry', async () => {
+test('coverage workspace read failures retain their target and recover only after its retry', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
   await withDatabase(async (filename) => {
     const correction = authenticatedRoute(
       POST,
@@ -221,9 +230,27 @@ test('coverage workspace read failures retain their target and recover only afte
           ?.outcome,
         'rejected',
       );
+      assert.deepEqual(
+        log.mock.calls.map((call) => call.arguments),
+        [['{"event":"route_failure","operation":"coverage_correction","category":"unexpected"}']],
+      );
     } finally {
       database.close();
     }
+  });
+});
+
+test('coverage reads return a safe error and log no error details', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  await withDatabase(async (filename) => {
+    rmSync(filename);
+    const response = GET();
+    assert.equal(response.status, 500);
+    assert.deepEqual(await response.json(), { error: 'Could not load coverage' });
+    assert.deepEqual(
+      log.mock.calls.map((call) => call.arguments),
+      [['{"event":"route_failure","operation":"coverage_read","category":"database"}']],
+    );
   });
 });
 

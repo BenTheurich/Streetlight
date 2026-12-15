@@ -113,6 +113,7 @@ export function TerritoryEditor({
   );
   const [addressQuery, setAddressQuery] = useState(draft.originAddress);
   const [placeSearchFailed, setPlaceSearchFailed] = useState(!mapsApiKey);
+  const [addressError, setAddressError] = useState('');
   const [notice, setNotice] = useState(view.notice);
   const addressInputRef = useRef<HTMLInputElement>(null);
   const placeSearchRef = useRef<HTMLDivElement>(null);
@@ -121,6 +122,8 @@ export function TerritoryEditor({
   const pendingAddress =
     view.addressLookup.kind === 'candidate' ? view.addressLookup.candidate : null;
   const geocoding = view.addressLookup.kind === 'looking';
+  const addressProblem =
+    view.addressLookup.kind === 'failed' ? view.addressLookup.message : addressError;
   const saving = view.operation.kind === 'saving';
   const importing = view.operation.kind === 'importing';
   const importStage = view.operation.kind === 'importing' ? view.operation.stage : 'queued';
@@ -132,6 +135,7 @@ export function TerritoryEditor({
           willImport: view.operation.target === 'import',
         }
       : null;
+  const disconnected = view.operation.kind === 'disconnected' ? view.operation : null;
   const backgroundImportComplete = view.operation.kind === 'completed';
   const savingApartmentId = view.apartment?.savingId ?? null;
   const apartmentSaveFailure = view.apartment?.failure ?? null;
@@ -246,7 +250,7 @@ export function TerritoryEditor({
   useEffect(() => setNotice(view.notice), [view.notice]);
 
   useEffect(() => {
-    if (!hasUnsavedChanges) {
+    if (!view.warnBeforeUnload) {
       return;
     }
     const warn = (event: BeforeUnloadEvent) => {
@@ -254,13 +258,13 @@ export function TerritoryEditor({
     };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [hasUnsavedChanges]);
+  }, [view.warnBeforeUnload]);
 
   useEffect(() => {
-    if (addressEditing) {
+    if (addressEditing && placeSearchFailed) {
       addressInputRef.current?.focus();
     }
-  }, [addressEditing]);
+  }, [addressEditing, placeSearchFailed]);
 
   useEffect(
     () => () => {
@@ -273,8 +277,17 @@ export function TerritoryEditor({
 
   useEffect(() => {
     const container = placeSearchRef.current;
-    if (!addressEditing || !mapsApiKey || !container) return;
+    if (!addressEditing || !mapsApiKey || placeSearchFailed || !container) return;
     let disposed = false;
+    let selectionVersion = 0;
+
+    function fallBackToManualAddress() {
+      if (disposed) return;
+      workflow.edit({ kind: 'address-candidate', candidate: null });
+      setAddressQuery('');
+      setAddressError('Address search is unavailable. Enter the full church address below.');
+      setPlaceSearchFailed(true);
+    }
 
     void loadGoogleMaps(mapsApiKey)
       .then(async (maps) => {
@@ -286,16 +299,20 @@ export function TerritoryEditor({
         autocomplete.className = 'territory-place-autocomplete';
         autocomplete.description = 'Search for your church or address';
         autocomplete.placeholder = 'Search for your church or address';
-        autocomplete.addEventListener('input', () =>
-          workflow.edit({ kind: 'address-candidate', candidate: null }),
-        );
+        autocomplete.addEventListener('input', () => {
+          selectionVersion += 1;
+          workflow.edit({ kind: 'address-candidate', candidate: null });
+        });
+        autocomplete.addEventListener('gmp-error', fallBackToManualAddress);
         autocomplete.addEventListener('gmp-select', async (event) => {
+          const version = ++selectionVersion;
           try {
             const place = (
               event as google.maps.places.PlacePredictionSelectEvent
             ).placePrediction.toPlace();
             await place.fetchFields({ fields: ['formattedAddress', 'location'] });
-            if (disposed || !place.formattedAddress || !place.location) {
+            if (disposed || version !== selectionVersion) return;
+            if (!place.formattedAddress || !place.location) {
               throw new Error('Could not resolve that address');
             }
             const nextAddress: PendingAddress = {
@@ -306,20 +323,19 @@ export function TerritoryEditor({
             workflow.edit({ kind: 'address-candidate', candidate: nextAddress });
             setNotice('Address found. Confirm the new church location.');
           } catch {
-            workflow.edit({ kind: 'address-candidate', candidate: null });
-            setNotice('Could not resolve that address. Try another search.');
+            if (version === selectionVersion) fallBackToManualAddress();
           }
         });
         container.replaceChildren(autocomplete);
         autocomplete.focus();
       })
-      .catch(() => setPlaceSearchFailed(true));
+      .catch(fallBackToManualAddress);
 
     return () => {
       disposed = true;
       container.replaceChildren();
     };
-  }, [addressEditing, mapsApiKey, workflow]);
+  }, [addressEditing, mapsApiKey, placeSearchFailed, workflow]);
 
   const transitionReviewSection = useCallback(
     (nextSection: ReviewSection | null) => {
@@ -398,6 +414,7 @@ export function TerritoryEditor({
   }
 
   async function lookUpAddress() {
+    setAddressError('');
     setNotice('Looking up address…');
     const result = await workflow.resolveAddress(addressQuery);
     setNotice(result.ok ? 'Address found. Confirm the new church location.' : result.message);
@@ -435,7 +452,7 @@ export function TerritoryEditor({
   const operationPlacement = 'placement' in view.operation ? view.operation.placement : 'surface';
   const retryAvailable = active && saveFailure?.recovery === 'retry';
   const saveStatus =
-    saving || importing || saveFailure || backgroundImportComplete ? (
+    saving || importing || saveFailure || disconnected || backgroundImportComplete ? (
       <OperationStatus
         action={
           saveFailure ? (
@@ -448,6 +465,10 @@ export function TerritoryEditor({
                 Return to Region Setup
               </button>
             ) : undefined
+          ) : disconnected ? (
+            <button onClick={() => void workflow.recover()} type="button">
+              {disconnected.reason === 'session' ? 'Reload to sign in' : 'Check again'}
+            </button>
           ) : backgroundImportComplete ? (
             <button onClick={() => workflow.dismiss()} type="button">
               Dismiss
@@ -463,13 +484,25 @@ export function TerritoryEditor({
                   ? `${saveFailure.message} Your setup choices are still here.`
                   : `${saveFailure.message} Your previous saved region is still active.`
                 : `${saveFailure.message} Your draft is still here.`
-            : backgroundImportComplete
-              ? 'The street import finished and the region was saved. Reload if map totals have not refreshed.'
-              : importing
-                ? setupRequired
-                  ? 'This usually takes around two minutes. You can safely refresh this page.'
-                  : 'This usually takes around two minutes. Your saved region remains active, and you can keep working.'
-                : 'Your draft stays here until Streetlight confirms the save.'
+            : disconnected
+              ? disconnected.reason === 'session'
+                ? disconnected.stage
+                  ? 'Street data preparation does not depend on this page. Sign in again to see whether it finished.'
+                  : hasUnsavedChanges
+                    ? 'Your changes are not saved. Sign in from another tab, then save them here.'
+                    : 'Sign in again to keep working.'
+                : disconnected.stage
+                  ? setupRequired
+                    ? 'Streetlight keeps trying to reconnect. Street data preparation does not depend on this page.'
+                    : 'Streetlight keeps trying to reconnect. Street data preparation does not depend on this page, and your saved region remains active.'
+                  : 'Streetlight could not check whether a street data refresh is already running. It keeps trying, and you can keep editing.'
+              : backgroundImportComplete
+                ? 'The street import finished and the region was saved. Reload if map totals have not refreshed.'
+                : importing
+                  ? setupRequired
+                    ? 'Preparation time varies by region. You can safely refresh this page.'
+                    : 'Preparation time varies by region. Your saved region remains active, and you can keep working.'
+                  : 'Your draft stays here until Streetlight confirms the save.'
         }
         headline={
           saveFailure
@@ -478,14 +511,18 @@ export function TerritoryEditor({
               : saveFailure.willImport
                 ? 'Street import did not finish'
                 : 'Region changes were not saved'
-            : backgroundImportComplete
-              ? 'Street data refreshed'
-              : importing
-                ? importStageLabels[importStage]
-                : 'Saving region changes'
+            : disconnected
+              ? disconnected.reason === 'session'
+                ? 'Your session has ended'
+                : 'Streetlight is disconnected'
+              : backgroundImportComplete
+                ? 'Street data refreshed'
+                : importing
+                  ? importStageLabels[importStage]
+                  : 'Saving region changes'
         }
         placement={operationPlacement}
-        tone={saveFailure ? 'error' : backgroundImportComplete ? 'success' : 'busy'}
+        tone={saveFailure || disconnected ? 'error' : backgroundImportComplete ? 'success' : 'busy'}
       />
     ) : null;
 
@@ -567,6 +604,16 @@ export function TerritoryEditor({
           />
         )}
         <div className="sidebar-scroll" inert={leaveControlsDisabled}>
+          {view.lastImport && (
+            <p className="quality-source-note">
+              The last street import, started{' '}
+              {new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(
+                new Date(view.lastImport.startedAt),
+              )}
+              , did not finish. Reason recorded then: {view.lastImport.reason} Your saved region was
+              not changed. Review the current settings before saving.
+            </p>
+          )}
           <details className="region-settings-disclosure" open={openReviewSection === 'region'}>
             {/* biome-ignore lint/a11y/noStaticElementInteractions: summary is the native disclosure control. */}
             <summary
@@ -600,6 +647,8 @@ export function TerritoryEditor({
                     <strong>{draft.originAddress}</strong>
                     <button
                       onClick={() => {
+                        setPlaceSearchFailed(!mapsApiKey);
+                        setAddressError('');
                         setAddressEditing(true);
                         setAddressQuery('');
                         workflow.edit({ kind: 'address-candidate', candidate: null });
@@ -620,6 +669,7 @@ export function TerritoryEditor({
                         id="church-address"
                         onChange={(event) => {
                           setAddressQuery(event.target.value);
+                          setAddressError('');
                           workflow.edit({ kind: 'address-candidate', candidate: null });
                         }}
                         placeholder="Search for your church or address"
@@ -627,7 +677,25 @@ export function TerritoryEditor({
                         value={addressQuery}
                       />
                     ) : (
-                      <div ref={placeSearchRef} />
+                      <>
+                        <div ref={placeSearchRef} />
+                        <button
+                          className="secondary"
+                          onClick={() => {
+                            workflow.edit({ kind: 'address-candidate', candidate: null });
+                            setAddressQuery('');
+                            setPlaceSearchFailed(true);
+                          }}
+                          type="button"
+                        >
+                          Enter address manually
+                        </button>
+                      </>
+                    )}
+                    {addressProblem && (
+                      <p className="field-error" role="alert">
+                        {addressProblem}
+                      </p>
                     )}
                     <div className={placeSearchFailed ? 'button-row' : 'address-editor-actions'}>
                       <button
@@ -647,7 +715,7 @@ export function TerritoryEditor({
                           onClick={lookUpAddress}
                           type="button"
                         >
-                          Look up
+                          {geocoding ? 'Looking up…' : 'Look up'}
                         </button>
                       )}
                     </div>
@@ -1252,8 +1320,8 @@ export function TerritoryEditor({
                     <div className="import-quality-warning">
                       <strong>Some roads need review</strong>
                       <p>
-                        Include any residential streets that should be covered. Tract estimates may
-                        be low in some areas.
+                        {savedWorkspace.import.quality.warnings.join(' ')} Include any residential
+                        streets that should be covered. Tract estimates may be low in some areas.
                       </p>
                       <button
                         className="quality-road-review-action"
@@ -1348,7 +1416,7 @@ export function TerritoryEditor({
                 {hasUnsavedChanges && !saving && !saveFailure && !backgroundImportComplete && (
                   <p aria-live="polite">{notice}</p>
                 )}
-                {importRequired && !importing && (
+                {importRequired && !importing && !disconnected?.stage && (
                   <p className="import-notice">
                     {setupRequired
                       ? 'Saving will prepare the streets in your region. Setup will finish when they are ready.'

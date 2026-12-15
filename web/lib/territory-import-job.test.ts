@@ -7,11 +7,20 @@ import test from 'node:test';
 import { migrateDatabase, openDatabase } from '../db/migrate.mjs';
 import { seedDatabase } from '../db/seed.mjs';
 import { TEMECULA_TEST_WORKSPACE, withTemeculaWorkspace } from '../test/workspace-fixtures.ts';
-import type { ImportedTerritoryInput, OvertureImportStage } from './overture-import.ts';
+import {
+  type ImportedTerritoryInput,
+  OvertureImportError,
+  type OvertureImportErrorCode,
+  type OvertureImportStage,
+} from './overture-import.ts';
 import { applyMvpCapabilities } from './product-capabilities.ts';
 import { territoryDraftFromWorkspace } from './territory-client.ts';
 import type { TerritoryDraftInput } from './territory-draft.ts';
-import { createTerritoryImportLifecycle, type TerritoryImportJob } from './territory-import-job.ts';
+import {
+  createTerritoryImportLifecycle,
+  type TerritoryImportJob,
+  type TerritorySaveBase,
+} from './territory-import-job.ts';
 import { getTerritoryWorkspace } from './territory-persistence.ts';
 import { runInWorkspace, type WorkspaceScope } from './workspace-scope.ts';
 
@@ -240,6 +249,55 @@ test('an active import blocks a contained save and remains the only commit', asy
   });
 });
 
+test('a save based on a region that has since changed is refused', async () => {
+  await withDatabase(async (filename) => {
+    let completedAt = '2026-08-03T12:00:00.000Z';
+    const lifecycle = createTerritoryImportLifecycle({
+      filename,
+      runImport: async (center, radiusMiles) =>
+        importedTerritory({ center, radiusMiles }, { completedAt }),
+    });
+    const loaded = () => {
+      const workspace = getTerritoryWorkspace(filename);
+      const settings = territoryDraftFromWorkspace(workspace);
+      const base: TerritorySaveBase = {
+        settings,
+        importCompletedAt: workspace.import.completedAt,
+      };
+      return { draft: structuredClone(settings), base: JSON.parse(JSON.stringify(base)) };
+    };
+    const refused = (page: ReturnType<typeof loaded>) => {
+      const before = getTerritoryWorkspace(filename);
+      assert.equal(lifecycle.save(page.draft, page.base).kind, 'conflict');
+      assert.deepEqual(getTerritoryWorkspace(filename), before);
+    };
+    lifecycle.save(importDraft(filename));
+    await waitForStatus(lifecycle, 'succeeded');
+
+    const beforeImport = loaded();
+    const wider = loaded();
+    wider.draft.center = [wider.draft.center[0] + 0.01, wider.draft.center[1]];
+    completedAt = '2026-08-04T12:00:00.000Z';
+    assert.equal(lifecycle.save(wider.draft, wider.base).kind, 'importing');
+    await waitForStatus(lifecycle, 'succeeded');
+    beforeImport.draft.excludedSegmentIds = [getTerritoryWorkspace(filename).segments[0].id];
+    refused(beforeImport);
+
+    const otherTab = loaded();
+    const first = loaded();
+    first.draft.boundaryShape = first.draft.boundaryShape === 'circle' ? 'square' : 'circle';
+    assert.equal(lifecycle.save(first.draft, first.base).kind, 'saved');
+    otherTab.draft.radiusMiles -= 0.1;
+    refused(otherTab);
+
+    const current = loaded();
+    assert.equal(lifecycle.save(current.draft, current.base).kind, 'saved');
+    // The same settings on replaced street data are a different region.
+    current.base.importCompletedAt = '2026-08-03T12:00:00.000Z';
+    refused(current);
+  });
+});
+
 test('separate lifecycle instances share one claimed process and stages never move backward', async () => {
   await withDatabase(async (filename) => {
     const draft = importDraft(filename);
@@ -345,7 +403,7 @@ test('observe reclaims a queued crash record and failed work retries with a new 
     const failed = await waitForStatus(lifecycle, 'failed');
     assert.equal(
       failed.job?.error,
-      'Street data preparation failed. Your previous saved territory is still active.',
+      'Street data preparation failed. Try again, and contact support if it keeps failing.',
     );
 
     const retry = lifecycle.save(draft);
@@ -372,7 +430,7 @@ test('invalid fake output and a missing real Python executable fail safely', asy
       const failed = await waitForStatus(lifecycle, 'failed');
       assert.equal(
         failed.job?.error,
-        'Street data preparation failed. Your previous saved territory is still active.',
+        'Street data preparation failed. Try again, and contact support if it keeps failing.',
       );
       assert.deepEqual(getTerritoryWorkspace(filename), before);
     });
@@ -394,6 +452,84 @@ test('invalid fake output and a missing real Python executable fail safely', asy
       }
     });
   });
+});
+
+test('the selected release is persisted and its historical data is reused offline', async (context) => {
+  const info = context.mock.method(console, 'info', () => {});
+  await withDatabase(async (filename) => {
+    let release = '2026-08-19.0';
+    let imports = 0;
+    const lifecycle = createTerritoryImportLifecycle({
+      filename,
+      runImport: async (center, radiusMiles, _onStage, onSource) => {
+        imports += 1;
+        onSource?.({ release, schemaVersion: '2.1.0' });
+        return importedTerritory({ center, radiusMiles }, { release });
+      },
+    });
+    lifecycle.save(importDraft(filename));
+    await waitForStatus(lifecycle, 'succeeded');
+    const contained = territoryDraftFromWorkspace(getTerritoryWorkspace(filename));
+    contained.radiusMiles -= 0.1;
+    assert.equal(lifecycle.save(contained).kind, 'saved');
+    assert.equal(getTerritoryWorkspace(filename).import.release, '2026-08-19.0');
+    assert.equal(imports, 1);
+
+    release = '2026-11-18.0';
+    const expanded = importDraft(filename);
+    expanded.center = [expanded.center[0] + 0.1, expanded.center[1]];
+    const started = lifecycle.save(expanded);
+    assert.equal(started.kind, 'importing');
+    if (started.kind !== 'importing') return;
+    await waitForStatus(lifecycle, 'succeeded');
+    assert.equal(getTerritoryWorkspace(filename).import.release, release);
+    assert.deepEqual(info.mock.calls.at(-1)?.arguments, [
+      'Territory import source selected',
+      { jobId: started.job.id, release, schemaVersion: '2.1.0' },
+    ]);
+  });
+});
+
+test('failures store actionable copy and log only the job ID and code', async (context) => {
+  const log = context.mock.method(console, 'error', () => {});
+  const secret = 'provider response with a private location';
+  const identityConflict = new Error(secret);
+  identityConflict.name = 'TerritoryIdentityConflictError';
+  const importError = (code: OvertureImportErrorCode) => new OvertureImportError(code, secret);
+  const cases: [Error, string, RegExp][] = [
+    [importError('transient'), 'transient', /few minutes/],
+    [importError('unavailable'), 'unavailable', /not available right now/],
+    [importError('incompatible'), 'incompatible', /contact support/i],
+    [importError('timeout'), 'timeout', /too long/],
+    [importError('start_failed'), 'start_failed', /preparation failed/],
+    [importError('invalid_output'), 'invalid_output', /preparation failed/],
+    [new Error(secret), 'unknown', /preparation failed/],
+    [
+      identityConflict,
+      'identity_conflict',
+      /linked to your packets changed.*saved work is unchanged.*support/i,
+    ],
+  ];
+  for (const [error, code, message] of cases) {
+    await withDatabase(async (filename) => {
+      const before = getTerritoryWorkspace(filename);
+      const lifecycle = createTerritoryImportLifecycle({
+        filename,
+        runImport: async () => {
+          throw error;
+        },
+      });
+      lifecycle.save(importDraft(filename));
+      const { job } = await waitForStatus(lifecycle, 'failed');
+      assert.match(job?.error ?? '', message);
+      assert.doesNotMatch(job?.error ?? '', /provider|private|previous saved/i);
+      assert.deepEqual(log.mock.calls.at(-1)?.arguments, [
+        'Territory import failed',
+        { jobId: job?.id, code },
+      ]);
+      assert.deepEqual(getTerritoryWorkspace(filename), before);
+    });
+  }
 });
 
 test('progress write failures do not block atomic success or expose preserved apartments', async () => {

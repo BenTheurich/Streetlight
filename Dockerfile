@@ -37,4 +37,8 @@ ENV NODE_ENV=production \
 WORKDIR /app/web
 USER node
 EXPOSE 3000
+
+# Keep this last so a new revision does not invalidate the build layers above.
+ARG STREETLIGHT_REVISION=unknown
+LABEL org.opencontainers.image.revision=$STREETLIGHT_REVISION
 CMD ["sh", "../scripts/start-production.sh"]

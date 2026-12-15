@@ -29,13 +29,25 @@ test('an import-requiring save returns immediately and failure leaves saved terr
       const draft = territoryDraftFromWorkspace(before);
       draft.radiusMiles = 5;
       draft.excludedSegmentIds = [before.segments[0].id];
-      const response = await updateTerritory(
-        new Request('http://streetlight.local/api/territory', {
-          method: 'PATCH',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(draft),
-        }),
-      );
+      const patch = (body: unknown) =>
+        updateTerritory(
+          new Request('http://streetlight.local/api/territory', {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          }),
+        );
+      const base = {
+        settings: territoryDraftFromWorkspace(before),
+        importCompletedAt: before.import.completedAt,
+      };
+      const stale = { ...base, settings: { ...base.settings, radiusMiles: 1.25 } };
+      for (const body of [draft, { ...draft, base: null }, { ...draft, base: stale }]) {
+        const refused = await patch(body);
+        assert.equal(refused.status, 409);
+        assert.match(((await refused.json()) as { error: string }).error, /Reload Region Setup/);
+      }
+      const response = await patch({ ...draft, base });
 
       assert.equal(response.status, 202);
       const payload = (await response.json()) as { job: { id: string } };

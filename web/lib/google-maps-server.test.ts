@@ -45,6 +45,28 @@ test('geocoding rejects an address Google cannot resolve', async () => {
   );
 });
 
+test('geocoding failures unrelated to the address ask the administrator to try later', async () => {
+  const failures: [string, () => Promise<Response>][] = [
+    ['network', () => Promise.reject(new TypeError('fetch failed'))],
+    ['HTTP', async () => new Response('Service unavailable', { status: 503 })],
+    ['non-JSON', async () => new Response('<html></html>')],
+    ['malformed result', async () => Response.json({ status: 'OK', results: [{}] })],
+    ...['OVER_QUERY_LIMIT', 'OVER_DAILY_LIMIT', 'REQUEST_DENIED', 'UNKNOWN_ERROR'].map(
+      (status): [string, () => Promise<Response>] => [
+        status,
+        async () => Response.json({ status, results: [], error_message: 'Provider detail' }),
+      ],
+    ),
+  ];
+  for (const [name, fetcher] of failures) {
+    await assert.rejects(
+      () => geocodeAddress('31087 Nicolas Rd', fetcher, 'server-test-key'),
+      { message: 'Address lookup is unavailable right now. Please try again later.' },
+      name,
+    );
+  }
+});
+
 test('geocoding rejects missing server configuration before making a request', async () => {
   let called = false;
   const fetcher: typeof fetch = async () => {

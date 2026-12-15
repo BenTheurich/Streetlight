@@ -366,7 +366,16 @@ test('reimport retains assigned addresses for imported and preserved manual segm
     saveTerritoryDraft(draft, {
       filename,
       imported: importedTerritoryFixture([
-        importedSegmentFixture('new-road', 'New Road', 'residential', 3),
+        {
+          ...importedSegmentFixture('new-road', 'New Road', 'residential', 3),
+          geometry: {
+            type: 'LineString',
+            coordinates: [
+              [-117.1159, 33.5429],
+              [-117.1158, 33.543],
+            ],
+          },
+        },
       ]),
     });
 
@@ -708,7 +717,16 @@ test('reimport preserves the last approved geometry when Overture drops its sour
       {
         filename,
         imported: importedTerritoryFixture([
-          importedSegmentFixture('new-road', 'New Road', 'residential', 3),
+          {
+            ...importedSegmentFixture('new-road', 'New Road', 'residential', 3),
+            geometry: {
+              type: 'LineString',
+              coordinates: [
+                [-117.1159, 33.5429],
+                [-117.1158, 33.543],
+              ],
+            },
+          },
         ]),
       },
     );

@@ -86,15 +86,32 @@ export function ReconciliationTool({
   const editingPacketId = ready?.draft.editingPacketId ?? null;
   const reconciliationView = ready?.draft.view ?? 'active';
   const reviewing = ready?.draft.reviewing ?? false;
-  const operation = ready?.operation ?? null;
-  const feedback = ready?.feedback ?? null;
+  const { operation, feedback } =
+    snapshot.kind === 'idle' ? { operation: null, feedback: null } : snapshot;
   const loading = snapshot.kind === 'idle' || snapshot.kind === 'loading';
   const busy = operation !== null;
   const mutationControlsDisabled = ready?.mutationControlsDisabled ?? false;
+  const sync = ready?.sync ?? null;
+  const refreshing = sync?.kind === 'refreshing';
+  const hasUnsavedChoices = packetOutcomes.size > 0;
+  // A new tab keeps the unsaved choices in this one.
+  const signInLink = (snapshot.kind === 'ready' || snapshot.kind === 'unavailable') &&
+    snapshot.signInRequired && (
+      <a className="reconciliation-history-link" href="/login" rel="noreferrer" target="_blank">
+        Sign in
+      </a>
+    );
 
   useEffect(() => {
     if (active) void workflow.act({ kind: 'load' });
   }, [active, workflow]);
+
+  useEffect(() => {
+    if (!hasUnsavedChoices) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [hasUnsavedChoices]);
 
   useEffect(() => {
     if (!active || !ready || ready.mutationControlsDisabled || !target) return;
@@ -121,6 +138,17 @@ export function ReconciliationTool({
     complete: [],
     cancel: [],
   };
+  // Undo moves a packet out of history, so its result needs a place outside the packet's card.
+  const correctedPacketId =
+    operation?.kind === 'correction'
+      ? operation.attempt.packetId
+      : feedback?.operation === 'correction' && feedback.tone === 'success'
+        ? feedback.attempt.packetId
+        : null;
+  const listedPackets = reconciliationView === 'active' ? activePackets : historyPackets;
+  const unlistedCorrectionId = listedPackets.some(({ id }) => id === correctedPacketId)
+    ? null
+    : correctedPacketId;
   const reviewReady = projection?.submission != null;
   const packetById = new Map(batch?.packets.map((packet) => [packet.id, packet]) ?? []);
 
@@ -136,9 +164,9 @@ export function ReconciliationTool({
     await workflow.act({ kind: 'correct', attempt });
   }
 
-  function correctionStatus(packet: ReconciliationPacket) {
+  function correctionStatus(packetId: ReconciliationPacket['id']) {
     const control = correctionControlForPacket(
-      packet.id,
+      packetId,
       operation?.kind === 'correction' ? operation.attempt : null,
       feedback?.operation === 'correction' ? feedback : null,
     );
@@ -165,26 +193,29 @@ export function ReconciliationTool({
                 void workflow.act({
                   kind: 'recover',
                   operation: 'correction',
-                  packetId: packet.id,
+                  packetId,
                 })
               }
               type="button"
             >
-              Reload to verify
+              Reload packets
             </button>
           ) : retryAttempt ? (
-            <button
-              onClick={() =>
-                void workflow.act({
-                  kind: 'recover',
-                  operation: 'correction',
-                  packetId: packet.id,
-                })
-              }
-              type="button"
-            >
-              {retryAttempt.coveredOn === null ? 'Try undo again' : 'Try date change again'}
-            </button>
+            <>
+              {signInLink}{' '}
+              <button
+                onClick={() =>
+                  void workflow.act({
+                    kind: 'recover',
+                    operation: 'correction',
+                    packetId,
+                  })
+                }
+                type="button"
+              >
+                {retryAttempt.coveredOn === null ? 'Try undo again' : 'Try date change again'}
+              </button>
+            </>
           ) : undefined
         }
         detail={correctionFeedback.detail}
@@ -219,13 +250,16 @@ export function ReconciliationTool({
           {!loading && !workspace && (
             <OperationStatus
               action={
-                <button
-                  className="secondary"
-                  onClick={() => void workflow.act({ kind: 'recover', operation: 'load' })}
-                  type="button"
-                >
-                  Try again
-                </button>
+                <>
+                  {signInLink}{' '}
+                  <button
+                    className="secondary"
+                    onClick={() => void workflow.act({ kind: 'recover', operation: 'load' })}
+                    type="button"
+                  >
+                    Try again
+                  </button>
+                </>
               }
               detail={
                 snapshot.kind === 'unavailable'
@@ -236,7 +270,49 @@ export function ReconciliationTool({
               tone="error"
             />
           )}
-          {workspace && workspace.batches.length === 0 && (
+          {refreshing && activePackets.length === 0 && reconciliationView === 'active' && (
+            <OperationStatus
+              detail="Streetlight is checking for newly finalized packet sheets."
+              headline="Checking packet batches"
+              tone="busy"
+            />
+          )}
+          {sync?.kind === 'failed' && (
+            <div style={{ marginBottom: '1rem' }}>
+              <OperationStatus
+                action={
+                  <>
+                    {signInLink}{' '}
+                    <button
+                      className="secondary"
+                      onClick={() => void workflow.act({ kind: 'load' })}
+                      type="button"
+                    >
+                      Try again
+                    </button>
+                  </>
+                }
+                detail={
+                  (ready?.signInRequired
+                    ? 'Your session ended. Sign in using the new tab, then return here and try again.'
+                    : 'The packets shown may be out of date.') +
+                  (hasUnsavedChoices ? ' Your packet choices are still selected.' : '')
+                }
+                headline="Could not check for packet changes"
+                tone="error"
+              />
+            </div>
+          )}
+          {sync?.kind === 'updated' && (
+            <div style={{ marginBottom: '1rem' }}>
+              <OperationStatus
+                detail={sync.detail}
+                headline="Packet records reloaded"
+                tone="success"
+              />
+            </div>
+          )}
+          {workspace && workspace.batches.length === 0 && (!sync || sync.kind === 'updated') && (
             <p className="empty-state">No finalized packet batches yet.</p>
           )}
           {workspace && workspace.batches.length > 0 && (
@@ -294,26 +370,34 @@ export function ReconciliationTool({
                   />
                 </section>
               )}
-              {reconciliationView === 'active' && activeBatches.length === 0 && (
-                <section className="reconciliation-all-caught-up">
-                  <strong>All caught up</strong>
-                  <p>No packet sheets need reconciliation.</p>
-                  {historyBatches.length > 0 && (
-                    <button
-                      className="secondary"
-                      onClick={() => void workflow.act({ kind: 'view', view: 'history' })}
-                      type="button"
-                    >
-                      View history
-                    </button>
-                  )}
-                </section>
-              )}
+              {reconciliationView === 'active' &&
+                activeBatches.length === 0 &&
+                (!sync || sync.kind === 'updated') && (
+                  <section className="reconciliation-all-caught-up">
+                    <strong>All caught up</strong>
+                    <p>No packet sheets need reconciliation.</p>
+                    {historyBatches.length > 0 && (
+                      <button
+                        className="secondary"
+                        onClick={() => void workflow.act({ kind: 'view', view: 'history' })}
+                        type="button"
+                      >
+                        View history
+                      </button>
+                    )}
+                  </section>
+                )}
               {reconciliationView === 'history' && historyBatches.length === 0 && (
                 <p className="empty-state">No packet history yet.</p>
               )}
               {reconciliationView === 'active' && batch && activePackets.length > 0 && (
                 <section className="reconciliation-active-section">
+                  <p className="section-help">
+                    Compare this list with the paper sheets on your table. Choose <b>Still here</b>{' '}
+                    for each sheet on the table, including any brought back unused. Choose{' '}
+                    <b>Taken</b> for each sheet that is gone. Choose <b>Discarded</b> for a sheet
+                    you are throwing away without using.
+                  </p>
                   <div className="reconciliation-list">
                     {activePackets.map((packet) => {
                       const outcome = packetOutcomes.get(packet.id) ?? null;
@@ -380,7 +464,7 @@ export function ReconciliationTool({
                                   ? 'Cancels this packet and returns its streets for future generation.'
                                   : 'Choose one outcome'}
                           </span>
-                          {correctionStatus(packet)}
+                          {correctionStatus(packet.id)}
                         </article>
                       );
                     })}
@@ -505,7 +589,7 @@ export function ReconciliationTool({
                               </div>
                             </form>
                           )}
-                          {correctionStatus(packet)}
+                          {correctionStatus(packet.id)}
                         </article>
                       );
                     })}
@@ -519,7 +603,10 @@ export function ReconciliationTool({
                     {preview.complete.length} packet
                     {preview.complete.length === 1 ? '' : 's'} will be recorded as completed
                   </strong>
-                  <p>Coverage date: {formatDate(workspace.asOf)}</p>
+                  <p>
+                    Coverage date: {formatDate(workspace.asOf)}. If you confirm after midnight,
+                    Streetlight records the new date.
+                  </p>
                   {(
                     [
                       ['Mark completed', preview.complete],
@@ -557,6 +644,14 @@ export function ReconciliationTool({
               {preview.cancel.length > 0 ? ` · ${preview.cancel.length} will be cancelled` : ''}
             </p>
           )}
+          {reconciliationView === 'active' && reviewing && preview.cancel.length > 0 && (
+            <p>
+              <strong className="packet-warning">Discarding cannot be undone.</strong>{' '}
+              {preview.cancel.length} {preview.cancel.length === 1 ? 'packet' : 'packets'} will be
+              permanently cancelled.
+            </p>
+          )}
+          {unlistedCorrectionId && correctionStatus(unlistedCorrectionId)}
           {operation?.kind === 'confirm' ? (
             <OperationStatus
               detail="Your packet choices are locked while Streetlight records the whole batch."
@@ -572,8 +667,10 @@ export function ReconciliationTool({
                       onClick={() => void workflow.act({ kind: 'recover', operation: 'confirm' })}
                       type="button"
                     >
-                      Reload to verify
+                      Reload packets
                     </button>
+                  ) : feedback.tone === 'error' ? (
+                    signInLink || undefined
                   ) : undefined
                 }
                 detail={feedback.detail}
@@ -595,7 +692,7 @@ export function ReconciliationTool({
                     Back
                   </button>
                   <button
-                    disabled={mutationControlsDisabled}
+                    disabled={mutationControlsDisabled || refreshing}
                     onClick={() => void confirm()}
                     type="button"
                   >
@@ -608,11 +705,11 @@ export function ReconciliationTool({
                 </>
               ) : (
                 <button
-                  disabled={!reviewReady || mutationControlsDisabled}
+                  disabled={!reviewReady || mutationControlsDisabled || refreshing}
                   onClick={() => void workflow.act({ kind: 'review', reviewing: true })}
                   type="button"
                 >
-                  Review reconciliation
+                  {refreshing ? 'Checking packets…' : 'Review reconciliation'}
                 </button>
               )}
             </div>

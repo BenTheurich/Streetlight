@@ -7,6 +7,7 @@ import {
   type ReconciliationApplyResult,
   readReconciliation,
 } from '../../../lib/reconciliation-persistence.ts';
+import { logRouteFailure } from '../../../lib/route-diagnostics.ts';
 
 function json(body: unknown, status = 200): Response {
   return Response.json(body, { status });
@@ -33,6 +34,7 @@ export function getReconciliation(request?: Request): Response {
     return json(readReconciliation({ selection }));
   } catch (error) {
     if (error instanceof ReconciliationApplyError) return json({ error: error.message }, 404);
+    logRouteFailure('reconciliation_read', error);
     return json({ error: 'Could not load packet reconciliation' }, 500);
   }
 }
@@ -64,7 +66,8 @@ export async function reconcilePackets(request: Request): Promise<Response> {
   try {
     const result = applyReconciliation('reconcile', payload);
     return withAccountActivity(mutationResponse(result), { targetId });
-  } catch {
+  } catch (error) {
+    logRouteFailure('reconciliation', error);
     return withAccountActivity(json({ error: 'Could not reconcile packet batch' }, 500), {
       targetId,
     });
@@ -77,7 +80,8 @@ export async function correctPacket(request: Request): Promise<Response> {
   try {
     const result = applyReconciliation('completion', payload);
     return withAccountActivity(mutationResponse(result), { targetId });
-  } catch {
+  } catch (error) {
+    logRouteFailure('packet_correction', error);
     return withAccountActivity(json({ error: 'Could not change packet completion' }, 500), {
       targetId,
     });
