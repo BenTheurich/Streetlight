@@ -31,18 +31,27 @@ change: the `cloudflared` image digest in `compose.yaml`.
 Preserve the override. Do not stash, reset, or commit it on the host. Update this section after each
 accepted deployment.
 
+## Use Bash on the host
+
+The login shell on `gb-dev` is fish, and the command blocks in this guide need Bash. After connecting,
+start Bash and check it. Do this in every new SSH session, including for rollback:
+
+```text
+bash
+[ -n "$BASH_VERSION" ] && echo "OK bash $BASH_VERSION"
+```
+
 ## Redeploy an application change
 
 Test the change locally with `pnpm check`, commit it, push it, and confirm CI passes on `main`.
 CI does not deploy. Documentation-only changes need no image rebuild.
 
-Run every step in one Bash session on `gb-dev`, in order. Each block prints an `OK` line when it
+Run the host steps in one Bash session, in order. Each gating block prints an `OK` line when it
 succeeds. Stop if that line is missing.
 
-### 1. Validate the target
+### 1. Check the target without changing the host
 
-Set `streetlight_target` to the full 40-character commit SHA proposed for release. This step updates
-only the `origin/main` reference; it does not change the checkout, images, or containers.
+Set `streetlight_target` to the full 40-character commit SHA proposed for release. On `gb-dev`:
 
 ```bash
 cd /home/ben/Projects/Streetlight
@@ -50,42 +59,47 @@ streetlight_target=REPLACE_WITH_FULL_COMMIT_SHA
 streetlight_before=$(git rev-parse HEAD)
 
 streetlight_override_ok() {
-  [ "$(git status --porcelain)" = " M compose.yaml" ] &&
+  [ "$(git --no-optional-locks status --porcelain)" = " M compose.yaml" ] &&
   git show HEAD:compose.yaml |
     sed 's/51c9cefcb4569df44e1ad403ab1d3d8065aa8e84339bcfc6aee75502e1140339/c6c7ae1d5dfdcb094ad344ed68ccffc26635c9c6be80965664c33baf064b0515/' |
     cmp - compose.yaml
 }
 
-git fetch origin main &&
 [ "$(git branch --show-current)" = main ] &&
 streetlight_override_ok &&
-[ "$(git rev-parse --verify "$streetlight_target^{commit}")" = "$streetlight_target" ] &&
-[ "$(git rev-parse origin/main)" = "$streetlight_target" ] &&
-git merge-base --is-ancestor "$streetlight_before" "$streetlight_target" &&
-git diff --quiet "$streetlight_before" "$streetlight_target" -- compose.yaml &&
-echo "OK target $streetlight_target"
+[ "$(git ls-remote origin refs/heads/main | cut -f1)" = "$streetlight_target" ] &&
+echo "OK host $streetlight_before, target $streetlight_target"
 ```
 
-The checks require `main`, the exact digest override and no other change, a target equal to
-`origin/main`, and an unchanged committed `compose.yaml`. If the target changes `compose.yaml`,
-stop and agree with Ben how to carry the override forward.
+This requires `main`, the exact digest override with no other change, and a target equal to GitHub's
+`main`. It fetches nothing.
 
-Review what will ship, including any migrations:
+In the development checkout that contains the target, review what will ship. Use the host SHA printed
+above as `BEFORE`:
 
 ```bash
-git log --oneline "$streetlight_before..$streetlight_target"
-git diff --stat "$streetlight_before" "$streetlight_target"
-git diff --name-only "$streetlight_before" "$streetlight_target" -- web/db/migrations
+git --no-optional-locks log --oneline BEFORE..TARGET
+git --no-optional-locks diff --stat BEFORE TARGET
+git --no-optional-locks diff --name-only BEFORE TARGET -- web/db/migrations compose.yaml
 ```
 
-Run the [read-only diagnostics](#read-only-diagnostics). Resolve low disk space, an unhealthy service,
-or an active import before continuing.
+If `compose.yaml` is listed, stop and agree with Ben how to carry the override forward.
+
+Run the [read-only diagnostics](#read-only-diagnostics) on the host. Resolve low disk space, an
+unhealthy service, or an active import before continuing.
 
 ### 2. Get approval
 
-Give Ben the exact target SHA, the changes and migrations above, the diagnostics, and the expected
-brief interruption. Continue only after Ben approves deploying that SHA to `web`. Approval does not
-cover `cloudflared`, secrets, provider settings, or a different SHA.
+Before approval, do not fetch, tag, build, take a snapshot, or contact users. Give Ben the target SHA,
+changes, migrations, and diagnostics, and ask for each of these:
+
+- **Deploy:** fetch and build that SHA on `gb-dev`, then replace `web` with a brief interruption.
+- **Source check:** run the new image once in a disposable container that reads public map data.
+- **Live snapshot:** write a readable copy of all church data to `/data/snapshots`. This needs its own
+  explicit approval. If Ben declines it, confirm that he still wants to deploy without one.
+- **Pause:** who asks administrators to stop work, and when.
+
+Approval does not cover `cloudflared`, secrets, provider settings, or a different SHA.
 
 ### 3. Retain the running image and build
 
@@ -99,9 +113,14 @@ docker image tag "$streetlight_old_image" streetlight:previous &&
 echo "OK rollback image $streetlight_old_image"
 ```
 
-Record that image ID outside the SSH session. Then advance the checkout and build:
+Record that image ID outside the SSH session. Then fetch, recheck the target, advance, and build:
 
 ```bash
+git fetch origin main &&
+[ "$(git rev-parse origin/main)" = "$streetlight_target" ] &&
+git merge-base --is-ancestor "$streetlight_before" "$streetlight_target" &&
+git diff --quiet "$streetlight_before" "$streetlight_target" -- compose.yaml &&
+streetlight_override_ok &&
 git merge --ff-only "$streetlight_target" &&
 [ "$(git rev-parse HEAD)" = "$streetlight_target" ] &&
 streetlight_override_ok &&
@@ -113,31 +132,61 @@ streetlight_new_image=$(docker image inspect --format '{{.Id}}' streetlight:pilo
 echo "OK built $streetlight_new_image from $streetlight_target"
 ```
 
-The old app keeps running during the build. `streetlight:pilot` now names the new image, so do not run
-`docker compose up` for any other reason. If you stop here, run
+The old app keeps running. `streetlight:pilot` now names the new image, so do not run
+`docker compose up` before step 6. If you stop before then, run
 `docker image tag streetlight:previous streetlight:pilot`.
 
-### 4. Take the preflight snapshot
+### 4. Check the map source with the new image
 
-Ask administrators to pause work. Rerun the [job count](#read-only-diagnostics) and continue only when
-no import or PDF is active. Take the snapshot after the build so it is close to the replacement and
-precedes any migration:
+This container has no production volume, secrets, or tunnel, and is removed when it exits:
 
 ```bash
-streetlight_snapshot="/data/pre-deploy-$(date -u +%Y%m%dT%H%M%SZ).db" &&
-timeout 600 docker compose exec -T web node db/recovery.mjs backup \
-  /data/streetlight.db "$streetlight_snapshot" &&
-echo "OK snapshot $streetlight_snapshot"
+streetlight_started=$SECONDS
+docker run --rm --init --cap-drop ALL --security-opt no-new-privileges:true \
+  "$streetlight_new_image" timeout -k 30 600 \
+  /opt/importer/bin/python importer/overture_import.py --check-source
+streetlight_source_status=$?
+echo "Source check: exit $streetlight_source_status after $((SECONDS - streetlight_started)) seconds"
+[ "$streetlight_source_status" -eq 0 ] && echo "OK source check"
 ```
 
-The tool includes committed WAL data, checks integrity and foreign keys, and refuses to overwrite a
-file. Confirm the output contains `"integrity": "ok"`. The running `696e295` image has only this copy
-command; later images also provide `snapshots.mjs`, which adds a verifiable manifest. This copy shares a disk with the live database.
-See [backup and recovery](docs/BACKUP_RECOVERY.md) for off-machine protection and retention.
+Continue only on `OK source check`, and record the duration. Exit 1 usually means `AT RISK`; see
+[what each result means](ENVIRONMENTS.md#check-the-source). Exit 124 or 137 normally means the check
+hit the 10-minute ceiling.
 
-### 5. Replace only `web`
+Release selection stops itself after 3 minutes. The ceiling also covers DuckDB's extension download,
+which has no limit of its own. A real import repeats this work in a new container and must finish
+everything within 15 minutes. The September pilot import took 653 seconds, so if this check takes more
+than 4 minutes, ask Ben before replacing `web`.
+
+### 5. Take the approved snapshot
+
+Skip this step unless Ben approved the live snapshot. After the agreed pause, rerun the
+[job count](#read-only-diagnostics) and continue only when no import or PDF is active.
 
 ```bash
+docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privileges:true \
+  --mount type=volume,source=streetlight_data,target=/data \
+  "$streetlight_new_image" timeout -k 30 600 \
+  node db/snapshots.mjs create /data/streetlight.db /data/snapshots &&
+echo "OK snapshot"
+```
+
+The new image runs only the snapshot tool here: it starts no app or migration and has no secrets or
+network. The old app stays up, but `696e295` does not wait for a locked database, so a save during
+the snapshot can fail.
+
+Record the printed `snapshot` path and review its `counts`. The tool includes committed WAL data,
+checks integrity and foreign keys, and writes mode-600 files. Do not use the copy tool in the
+`696e295` image: it predates those private file modes. The snapshot shares a disk with the live
+database; see [backup and recovery](docs/BACKUP_RECOVERY.md) for its limits and for cleanup after a
+stopped run.
+
+### 6. Replace only `web`
+
+```bash
+[ "$streetlight_source_status" = 0 ] &&
+[ "$(docker image inspect --format '{{.Id}}' streetlight:pilot)" = "$streetlight_new_image" ] &&
 docker compose up -d --no-deps --no-build --wait web &&
 [ "$(docker inspect --format '{{.Image}}' "$(docker compose ps -q web)")" = "$streetlight_new_image" ] &&
 docker compose exec -T web node ../scripts/smoke-production.mjs http://127.0.0.1:3000 &&
@@ -146,28 +195,58 @@ docker compose exec -T web \
 echo "OK deployed $streetlight_target as $streetlight_new_image"
 ```
 
-Startup applies pending migrations without seeding and keeps the data volume. If any command fails,
-follow [roll back a failed replacement](#roll-back-a-failed-replacement).
+Startup applies pending migrations without seeding and keeps the data volume. If a command fails after
+`up` starts, or `up` has not returned after 5 minutes, follow
+[roll back a failed replacement](#roll-back-a-failed-replacement).
 
-### 6. Accept and record
+### 7. Accept and record
 
 Open the public app and verify sign-in and the changed workflow. Run the read-only diagnostics again,
-then record the target SHA, old and new image IDs, snapshot path, and check results in the task
-handoff. Keep `streetlight:previous` and the snapshot until Ben accepts the deployment.
+then record the target SHA, old and new image IDs, source-check duration, snapshot path, and check
+results in the task handoff. Keep `streetlight:previous` and the snapshot until Ben accepts the
+deployment.
 
 ## Roll back a failed replacement
 
-An image rollback keeps the current database, including migrations the new version applied. First
-confirm that the previous application works with that schema; use the migration list from step 1. If
-it does not, stop and follow [database recovery](docs/BACKUP_RECOVERY.md). Replacing live data needs
-Ben's separate approval and loses changes made after the snapshot.
+An image rollback keeps the current database, including migrations the new version applied. Confirm
+that the previous application works with that schema, using the migration list from step 1. Commits
+`696e295` and `3c7e6b9` have the same migrations. If the schema is incompatible, stop and follow
+[database recovery](docs/BACKUP_RECOVERY.md). Replacing live data needs Ben's separate approval and
+loses changes made after the snapshot.
 
-Set the old image ID again if the SSH session changed:
+In Bash, save the failed container's state and logs first, because recreating it deletes them:
 
 ```bash
-cd /home/ben/Projects/Streetlight
+[ -n "$BASH_VERSION" ] && cd /home/ben/Projects/Streetlight &&
+streetlight_log="$HOME/streetlight-failed-$(date -u +%Y%m%dT%H%M%SZ).log" &&
+( umask 077
+  {
+    docker inspect --format '{{.Image}} status={{.State.Status}} restarts={{.RestartCount}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}}' \
+      "$(docker compose ps -aq web)"
+    docker compose logs --no-color --no-log-prefix --timestamps --tail=1000 web
+  } 2>&1 | sed -E \
+    -e 's/[[:alnum:]._%+-]+@[[:alnum:].-]+/[email]/g' \
+    -e 's/(sk_|AIza|eyJ)[[:alnum:]_.-]+/[secret]/g' \
+    -e 's#(https?://[^[:space:]?"]+)\?[^[:space:]"]*#\1?[query]#g' \
+    -e 's/([^0-9:]|[^0-9]:)-?[0-9]{1,3}\.[0-9]{4,}/\1[number]/g' \
+    > "$streetlight_log" ) &&
+[ -s "$streetlight_log" ] && echo "OK logs $streetlight_log"
+```
+
+The masks cover emails, common key formats, URL queries, and coordinates. Names and street addresses
+can remain, so keep the file private and review it before sharing. If capture fails, note that and
+continue restoring service.
+
+If the log says `Database is missing` or `not a usable Streetlight database`, do not roll back.
+Image `696e295` lacks that startup check and could create a blank database. Follow
+[database recovery](docs/BACKUP_RECOVERY.md).
+
+Set the exact image ID recorded in step 3, then roll back:
+
+```bash
 streetlight_old_image=REPLACE_WITH_RECORDED_IMAGE_ID
 
+[ -n "$BASH_VERSION" ] &&
 [ "$(docker image inspect --format '{{.Id}}' streetlight:previous)" = "$streetlight_old_image" ] &&
 docker image tag streetlight:previous streetlight:pilot &&
 docker compose up -d --no-deps --no-build --force-recreate --wait web &&
@@ -180,22 +259,31 @@ echo "OK rolled back to $streetlight_old_image"
 
 The rollback is verified only when the final `OK` line appears and sign-in works. If the tag does not
 match the recorded ID, do not deploy it; find the recorded ID with `docker image ls --no-trunc`.
-Rollback does not change the Git checkout or runtime settings. Record that the running image differs
-from the checkout, and do not rebuild until the failure is understood.
+The Git checkout stays at the failed target. Record that difference, and do not rebuild until the
+failure is understood.
+
+**After a rollback to `696e295`, do not save Region Setup until a fixed release is deployed.** That
+image requests only Overture `2026-10-21.0`, which is
+[expected to be removed around December 20, 2026](ENVIRONMENTS.md#overture-releases). Its older
+section-matching rules can also move packet reservations and coverage to the wrong street section
+during a refresh. Tell Ben so administrators can be warned.
 
 ## Read-only diagnostics
 
-These commands do not change the checkout, containers, or database. Run them from
-`/home/ben/Projects/Streetlight`.
+These commands do not change the checkout, containers, or database. Run them in
+[Bash](#use-bash-on-the-host) from `/home/ben/Projects/Streetlight`.
 
-Disk space and inodes on the Docker filesystem, Docker usage, and database file sizes:
+Disk space, Docker usage, and database file sizes:
 
 ```bash
-df -h "$(docker info --format '{{.DockerRootDir}}')"
-df -i "$(docker info --format '{{.DockerRootDir}}')"
+df -h /
+docker compose exec -T web df -h /data
 docker system df
 docker compose exec -T web sh -c 'du -sh /data; ls -lh /data'
 ```
+
+The host user cannot run `df` on `/var/lib/docker` (`Permission denied`). `df -i /` adds inode use where
+the filesystem reports it; missing or zero totals mean it is unavailable, not that inodes have run out.
 
 Import job counts and the latest heartbeat for each status:
 
@@ -208,9 +296,10 @@ console.table(db.prepare("SELECT status, COUNT(*) AS jobs, MAX(heartbeat_at) AS 
 docker compose top web
 ```
 
-An empty table means no import jobs are recorded. A `queued` job, or a `running` job with a heartbeat in the last minute, is active. After a restart, an
-older `running` row can remain until an administrator's import status is next read. PDF requests have no
-job record; a Chromium process in `top` indicates one in progress.
+An empty table means no import jobs are recorded. A `queued` job, or a `running` job with a heartbeat in
+the last minute, is active. After a restart, an older `running` row can remain until an administrator's
+import status is next read. PDF requests have no job record; a Chromium process in `top` indicates one
+in progress.
 
 Status, restart count, out-of-memory state, and start time:
 
@@ -262,16 +351,8 @@ The smoke command requires HTTP 200 with exactly `{"status":"ok"}`, rejects redi
 30 seconds. If local health passes and public health fails, check the tunnel, Cloudflare, DNS, and host
 connectivity.
 
-Import source availability, in releases whose importer supports `--check-source`:
-
-```bash
-docker compose exec -T web /opt/importer/bin/python importer/overture_import.py --check-source
-```
-
-This contacts the public map-data source and starts no import. It ends with `OK`, or exits 1 with
-`AT RISK` when no release can be selected, imports are using an older fallback, or the selected release
-is aging. Read the warnings to tell which. An older image rejects the option with a usage error, which
-says nothing about the source.
+The map-source check is not a read-only diagnostic because DuckDB downloads extensions into the
+container. Run it only as the approved [disposable check](#4-check-the-map-source-with-the-new-image).
 
 ## Route failure logs
 
@@ -295,8 +376,8 @@ No output from `grep` means no matching line in the retained logs. Each line con
 Expected rejections, such as invalid input, stale proposals, and empty downloads, are not logged. These
 lines do not send alerts, and no monitoring service is configured.
 
-Other `web` output, including startup errors and logs from older images, can contain application details. Redact it
-before sharing.
+Other `web` output, including startup errors and logs from older images, can contain application
+details. Redact it before sharing.
 
 ## Configuration changes
 

@@ -70,8 +70,9 @@ python -m web.importer.overture_import --check-source
 
 The check uses anonymous public reads. It starts no import and opens no database. It prints the
 selected release, schema version, age, and approximate retention date, then exits 0 for `OK` or 1
-for `AT RISK`. See [deployment diagnostics](DEPLOYMENT.md#read-only-diagnostics) for the same check
-in the production container.
+for `AT RISK`. DuckDB may download extensions into the user's home directory. For a deployment, run
+the check in a [disposable container](DEPLOYMENT.md#4-check-the-map-source-with-the-new-image), not
+in the production one.
 
 | Result | Meaning | Action |
 |---|---|---|
