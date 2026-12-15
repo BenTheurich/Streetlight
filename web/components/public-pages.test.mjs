@@ -19,6 +19,18 @@ const styles = [
   .map((file) => readFileSync(file, 'utf8'))
   .join('\n');
 
+// Landing CSS gives reduced-motion users 0.01ms transitions, and a busy browser can paint their
+// first frame. Reading animations flushes styles; repeat because inherited values start more.
+const settle = (page) =>
+  page.evaluate(async () => {
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    for (;;) {
+      const pending = document.getAnimations();
+      if (pending.length === 0) return;
+      await Promise.allSettled(pending.map((animation) => animation.finished));
+    }
+  });
+
 test('public pages keep their content visible at phone, tablet, and desktop widths', async (t) => {
   const browser = await chromium.launch({ headless: true });
   t.after(() => browser.close());
@@ -50,9 +62,7 @@ test('public pages keep their content visible at phone, tablet, and desktop widt
     }
     for (const width of [320, 820, 1024, 1440]) {
       await page.setViewportSize({ width, height: 900 });
-      await page.evaluate(
-        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
-      );
+      await settle(page);
       const heading = page.locator('main h2').last();
       await heading.evaluate((element) =>
         element.scrollIntoView({ block: 'start', behavior: 'instant' }),
@@ -96,10 +106,7 @@ test('public links have 44px targets and each drawer has a strong focus ring', a
       <body>${renderToStaticMarkup(createElement(component))}</body></html>`);
     for (const width of [320, 820, 1440]) {
       await page.setViewportSize({ width, height: 900 });
-      // Reduced motion uses 0.01ms transitions, so resized styles settle on the next frame.
-      await page.evaluate(
-        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
-      );
+      await settle(page);
       const links = await page.locator('header a, footer a').evaluateAll((elements) =>
         elements.map((element) => {
           const { width, height, left, right } = element.getBoundingClientRect();
@@ -115,11 +122,9 @@ test('public links have 44px targets and each drawer has a strong focus ring', a
     const focused = [];
     for (let tab = 0; tab < 7; tab += 1) {
       await page.keyboard.press('Tab');
+      await settle(page);
       focused.push(
-        await page.evaluate(async () => {
-          await new Promise((resolve) =>
-            requestAnimationFrame(() => requestAnimationFrame(resolve)),
-          );
+        await page.evaluate(() => {
           const style = getComputedStyle(document.activeElement);
           return [
             document.activeElement.tagName,

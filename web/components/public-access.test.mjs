@@ -16,6 +16,18 @@ const styles = [
   .join('\n');
 const script = readFileSync(new URL('../public/landing/public-access.js', import.meta.url), 'utf8');
 
+// Landing CSS gives reduced-motion users 0.01ms transitions, and a busy browser can paint their
+// first frame. Reading animations flushes styles; repeat because inherited values start more.
+const settle = (page) =>
+  page.evaluate(async () => {
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    for (;;) {
+      const pending = document.getAnimations();
+      if (pending.length === 0) return;
+      await Promise.allSettled(pending.map((animation) => animation.finished));
+    }
+  });
+
 test('Home preserves access drafts and recovers from network and non-JSON errors', async (t) => {
   const browser = await chromium.launch({ headless: true });
   t.after(() => browser.close());
@@ -67,6 +79,7 @@ test('Home preserves access drafts and recovers from network and non-JSON errors
   for (const [label, value] of Object.entries(fields)) {
     await dialog.getByLabel(label, { exact: true }).fill(value);
   }
+  await settle(page);
   const bounds = await dialog.boundingBox();
   await page.mouse.click(bounds.x + 10, bounds.height - 10);
   assert.equal(await dialog.evaluate((el) => el.open), true, 'inside padding is not the backdrop');
@@ -284,6 +297,7 @@ test('scrolled request forms keep every label and field clear of Close', async (
       [1440, 500],
     ]) {
       await page.setViewportSize({ width, height });
+      await settle(page);
       const result = await dialog.evaluate(async (element, classPrefix) => {
         const body = element.querySelector(`.${classPrefix}-body`);
         const close = element.querySelector(`.${classPrefix}-close`);
