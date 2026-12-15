@@ -257,6 +257,61 @@ test('an ambiguous replacement rolls back the region, history, and import genera
   });
 });
 
+test('conflicting or orphaned history rolls back the refresh and leaves every record alone', () => {
+  for (const orphaned of [false, true]) {
+    withSavedRegion([whole, other(5)], (filename) => {
+      finalizeLongRoad(filename);
+      const database = openDatabase(filename);
+      const state = () =>
+        JSON.stringify([
+          database.prepare('SELECT * FROM street_segments ORDER BY id').all(),
+          database.prepare('SELECT * FROM packet_segments ORDER BY packet_id').all(),
+          database.prepare('SELECT id, import_generation FROM territories ORDER BY id').all(),
+        ]);
+      try {
+        // Older refreshes could leave a packet on an archived row whose ID moved or disappeared.
+        database
+          .prepare(
+            "UPDATE street_segments SET is_current = 0 WHERE import_segment_id = 'overture:Long:0'",
+          )
+          .run();
+        if (!orphaned) {
+          database
+            .prepare(
+              `INSERT INTO street_segments
+                (id, church_id, territory_id, import_segment_id, source_segment_id, road_group_id,
+                  road_class, street_name, geometry_geojson, estimated_homes, activation_kind,
+                  import_generation)
+              SELECT id || ':moved', church_id, territory_id, import_segment_id, source_segment_id,
+                road_group_id, road_class, street_name, ?, estimated_homes, activation_kind,
+                import_generation + 1
+              FROM street_segments WHERE import_segment_id = 'overture:Long:0'`,
+            )
+            .run(JSON.stringify(split[1].geometry));
+        }
+        const saved = state();
+        assert.throws(() => refresh(filename, [...split, other(8)]), {
+          name: 'TerritoryIdentityConflictError',
+        });
+        assert.equal(state(), saved);
+      } finally {
+        database.close();
+      }
+    });
+  }
+});
+
+test('a covered street stays available when the source reclassifies it', () => {
+  withSavedRegion([whole], (filename) => {
+    insertCoverageCompletionFixture('overture:Long:0', '2026-07-01', filename);
+    refresh(filename, [{ ...whole, activationKind: 'hidden' }]);
+    const [segment] = getCoverageWorkspace(filename).segments;
+    assert.equal(segment.id, 'overture:Long:0');
+    assert.equal(segment.lastCoveredOn, '2026-07-01');
+    assert.equal(getTerritoryWorkspace(filename).segments[0].eligible, true);
+  });
+});
+
 test('draft activations and exclusions made on a split road stay on the exact saved sections', () => {
   const hiddenSplit = split.map((segment) => ({ ...segment, activationKind: 'hidden' as const }));
   withSavedRegion([...hiddenSplit, other(5)], (filename) => {

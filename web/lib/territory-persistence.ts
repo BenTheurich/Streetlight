@@ -407,19 +407,6 @@ function mergeImportedSegments(
     .all(workspaceTerritoryId(), workspaceChurchId(), workspaceChurchId()) as Array<
     Pick<SegmentRow, 'id' | 'source_segment_id' | 'geometry_geojson'>
   >;
-  const currentIds = new Set(current.map(({ id }) => id));
-  const archived = new Map(
-    linked
-      .filter(({ id }) => !currentIds.has(id))
-      .map((row) => [
-        row.id,
-        {
-          id: row.id,
-          sourceSegmentId: row.source_segment_id ?? row.id,
-          geometry: parseGeometry<LineString>(row.geometry_geojson),
-        },
-      ]),
-  );
   const protectedIds = new Set([
     ...linked.map(({ id }) => id),
     ...current.filter(({ activationKind }) => activationKind === 'manual').map(({ id }) => id),
@@ -430,7 +417,11 @@ function mergeImportedSegments(
     imported: imported.segments,
     protectedIds,
     excludedIds,
-    archived: [...archived.values()],
+    archived: linked.map((row) => ({
+      id: row.id,
+      sourceSegmentId: row.source_segment_id ?? row.id,
+      geometry: parseGeometry<LineString>(row.geometry_geojson),
+    })),
     generation,
   });
 }

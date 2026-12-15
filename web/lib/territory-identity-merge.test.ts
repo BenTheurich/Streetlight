@@ -275,3 +275,251 @@ test('a manual section stays exact without activating its siblings', () => {
   const merged = merge(current, [section('s', 0, [A, D], hidden)], { protect: ['overture:s:0'] });
   assert.deepEqual(merged.segments, current);
 });
+
+const rounded = ([x, y]: Position): Position => [Number(x.toFixed(7)), Number(y.toFixed(7))];
+const home = (
+  number: string,
+  position: Position,
+  overrides: Partial<TerritorySegmentVersion['addresses'][number]> = {},
+): TerritorySegmentVersion['addresses'][number] => ({
+  number,
+  street: 'Sample Road',
+  locality: null,
+  postcode: '92591',
+  position,
+  ...overrides,
+});
+const withHomes = (...addresses: TerritorySegmentVersion['addresses']) => ({
+  addresses,
+  estimatedHomes: addresses.length,
+});
+
+test('split points rounded to seven decimals never leave a duplicate beside a saved road', () => {
+  const C = rounded(at(0.6));
+  const E: Position = [D[0], D[1] + 0.005];
+  for (const amount of [0.123, 0.3, 0.377]) {
+    const B = rounded(at(amount));
+    // One source split again, and both pieces returning under sources never seen before.
+    for (const [first, second, last] of [
+      ['s', 's', 't'],
+      ['new-a', 'new-b', 'new-b'],
+    ]) {
+      const saved = section('s', 0, [A, C]);
+      const neighbor = section('t', 0, [C, D, E]);
+      const result = merge(
+        [saved, neighbor],
+        [section(first, 0, [A, B]), section(second, 1, [C, B]), section(last, 2, [C, D, E])],
+        { protect: [saved.id] },
+      );
+      assert.deepEqual(
+        result.segments.map(({ geometry }) => geometry),
+        [neighbor.geometry, saved.geometry],
+      );
+    }
+    // The replacement continues into the neighbor, so both saved sections stay.
+    const current = [section('s', 0, [A, C]), section('t', 0, [C, D])];
+    const result = merge(current, [section('s', 0, [A, B]), section('t', 0, [B, C, D])], {
+      protect: ['overture:s:0'],
+    });
+    assert.deepEqual(result.segments, current);
+  }
+});
+
+test('a public street split 10 cm off its saved line keeps its section and all five homes', () => {
+  // Boylston Street, Boston, in an archived public holdout and the 2026-11-18.0 release.
+  const boylston = (number: string, position: Position, postcode = '02215') =>
+    home(number, position, { street: 'BOYLSTON STREET', locality: 'BOSTON', postcode });
+  const named = { streetName: 'Boylston Street', roadClass: 'primary' };
+  const tail: Position[] = [
+    [-71.0893534, 42.3468567],
+    [-71.0893134, 42.3468673],
+    [-71.0892176, 42.3468925],
+  ];
+  const saved = section('old', 0, [[-71.0903784, 42.34658], [-71.0900931, 42.3466616], ...tail], {
+    ...named,
+    ...withHomes(
+      boylston('1101', [-71.089794, 42.3471217]),
+      boylston('1105', [-71.0899306, 42.3469387]),
+      boylston('1107', [-71.089794, 42.3471217]),
+      boylston('1140', [-71.0895029, 42.3465988]),
+      boylston('1154', [-71.0899306, 42.3464387]),
+    ),
+  });
+  const split: Position = [-71.0901404, 42.3466481];
+  const imported = [
+    section('new-a', 0, [[-71.0903784, 42.34658], split], { ...named, estimatedHomes: 0 }),
+    section('new-b', 0, [split, ...tail], {
+      ...named,
+      ...withHomes(
+        boylston('1101', [-71.0897934, 42.347113]),
+        boylston('1105', [-71.08993, 42.34693]),
+        boylston('1107', [-71.0897934, 42.347113]),
+        boylston('1140', [-71.0895023, 42.3465901], '02115'),
+        boylston('1154', [-71.08993, 42.34643], '02115'),
+      ),
+    }),
+  ];
+  const result = merge([saved], imported, { protect: [saved.id] });
+  assert.deepEqual(result.segments, [saved]);
+  // Nearly the same line is not exact geometry, so history never moves onto a refreshed section.
+  const shifted = section('old', 0, [A, [D[0], D[1] + 0.000001]], { estimatedHomes: 99 });
+  const whole = section('old', 0, [A, D]);
+  assert.deepEqual(merge([whole], [shifted], { protect: [whole.id] }).segments, [whole]);
+  assert.throws(
+    () => merge([], [shifted], { protect: [whole.id], archived: [whole] }),
+    TerritoryIdentityConflictError,
+  );
+});
+
+test('a refreshed street that continues past a saved road is never silently cut short', () => {
+  const E: Position = [D[0], D[1] + 0.005];
+  const saved = section('s', 0, [A, D]);
+  for (const source of ['s', 'new']) {
+    for (const end of [E, [D[0], D[1] + 0.00003] as Position]) {
+      assert.throws(
+        () => merge([saved], [section(source, 0, [A, D, end])], { protect: [saved.id] }),
+        TerritoryIdentityConflictError,
+      );
+    }
+  }
+  // A hidden section without homes is never assigned, so it stays whole beside the saved road.
+  const path = section('path', 0, [A, D, E], { activationKind: 'hidden', estimatedHomes: 0 });
+  assert.deepEqual(merge([saved], [path], { protect: [saved.id] }).segments, [path, saved]);
+  // With the rest of the road already saved, both saved sections stay and nothing is lost.
+  const current = [saved, section('s', 1, [D, E])];
+  const result = merge(current, [section('s', 0, [A, D, E])], { protect: [saved.id] });
+  assert.deepEqual(result.segments, current);
+});
+
+test('a split point that moved two meters keeps the neighbor that closes the gap', () => {
+  const current = [section('s', 0, [A, at(0.5)]), section('s', 1, [at(0.5), D])];
+  // The straight road A-D is about 1,210 meters long.
+  for (const amount of [0.5 - 2 / 1210, 0.5 + 2 / 1210]) {
+    const moved = rounded(at(amount));
+    const result = merge(current, [section('s', 0, [A, moved]), section('s', 1, [moved, D])], {
+      protect: ['overture:s:0'],
+    });
+    assert.deepEqual(result.segments, current);
+  }
+});
+
+test('a redrawn road keeps its independent extension or stops when they cannot be separated', () => {
+  const E: Position = [D[0], D[1] + 0.005];
+  const bend: Position = [at(0.5)[0], at(0.5)[1] + 0.00003];
+  const saved = section('s', 0, [A, D]);
+  const extension = section('s', 1, [D, E]);
+  const result = merge([saved], [section('s', 0, [A, bend, D]), extension], {
+    protect: [saved.id],
+  });
+  assert.deepEqual(result.segments, [extension, saved]);
+  for (const imported of [[section('s', 0, [A, bend, D, E])], [section('s', 0, [D, E])]]) {
+    assert.throws(
+      () => merge([saved], imported, { protect: [saved.id] }),
+      TerritoryIdentityConflictError,
+    );
+  }
+});
+
+test('one saved ID recorded on different streets stops the merge', () => {
+  const first = section('s', 0, [A, at(0.5)]);
+  const second = section('s', 0, [at(0.5), D]);
+  const options = { protect: [first.id] };
+  assert.throws(
+    () => merge([second], [second], { ...options, archived: [first] }),
+    TerritoryIdentityConflictError,
+  );
+  assert.throws(
+    () => merge([], [second], { ...options, archived: [first, second] }),
+    TerritoryIdentityConflictError,
+  );
+  // The same path with an added point is still one street.
+  const pointAdded = section('s', 0, [A, rounded(at(0.2)), at(0.5)]);
+  const result = merge([first], [first], { ...options, archived: [pointAdded, first] });
+  assert.deepEqual(result.segments, [first]);
+});
+
+test('an orphaned assignment stops when different sections now run along its street', () => {
+  const orphan = section('gone', 0, [A, D]);
+  const options = { protect: [orphan.id], archived: [orphan] };
+  for (const imported of [
+    [section('s', 0, [A, rounded(at(0.4))]), section('s', 1, [rounded(at(0.4)), D])],
+    [section('s', 0, [A, D, [D[0], D[1] + 0.005]])],
+  ]) {
+    assert.throws(() => merge([], imported, options), TerritoryIdentityConflictError);
+  }
+  const elsewhere = section('s', 0, [D, [D[0], D[1] + 0.005]]);
+  assert.deepEqual(merge([], [elsewhere], options).segments, [elsewhere]);
+});
+
+test('a home on a kept section is not counted again on a refreshed section', () => {
+  const corner = home('12', at(0.9));
+  const saved = section('s', 0, [A, D], withHomes(home('10', at(0.2)), corner));
+  const E: Position = [D[0] + 0.01, D[1]];
+  const halves = [section('s', 0, [A, at(0.5)]), section('s', 1, [at(0.5), D])];
+  const neighbor = (address: TerritorySegmentVersion['addresses'][number], roadClass: string) =>
+    section('next', 0, [D, E], { roadClass, addresses: [address], estimatedHomes: 1 });
+  const refreshed = (
+    address: TerritorySegmentVersion['addresses'][number],
+    roadClass = 'residential',
+    others: TerritorySegmentVersion[] = [],
+  ) =>
+    merge([saved, ...others], [...halves, neighbor(address, roadClass)], {
+      protect: [saved.id],
+    }).byId.get('overture:next:0');
+  const moved: Position = [corner.position[0] + 0.00001, corner.position[1]];
+  for (const address of [corner, home('12', moved), home('12', at(0.9), { postcode: null })]) {
+    const next = refreshed(address);
+    assert.deepEqual(next?.addresses, []);
+    assert.equal(next?.estimatedHomes, 0);
+    assert.equal(next?.activationKind, 'automatic');
+  }
+  assert.equal(refreshed(corner, 'tertiary')?.activationKind, 'hidden');
+  // Neither position nor postcode proves that this is the same home.
+  const unclear = home('12', moved, { postcode: '92592' });
+  assert.throws(() => refreshed(unclear), TerritoryIdentityConflictError);
+  const known = refreshed(unclear, 'residential', [neighbor(unclear, 'residential')]);
+  assert.equal(known?.estimatedHomes, 1);
+  assert.equal(refreshed(home('12', E, { postcode: '92592' }))?.estimatedHomes, 1);
+});
+
+test('homes moving from a redrawn road to newly drawn road of a known source are ambiguous', () => {
+  const bend: Position = [at(0.5)[0], at(0.5)[1] + 0.00003];
+  const E: Position = [D[0] + 0.01, D[1]];
+  const moved = withHomes(home('12', [at(0.5)[0] + 0.00001, at(0.5)[1]]));
+  const saved = section('s', 0, [A, D], withHomes(home('12', at(0.5))));
+  const known = section('known', 0, [D, E]);
+  for (const remaining of [[], [section('s', 0, [A, bend])]]) {
+    assert.throws(
+      () =>
+        merge([saved, known], [...remaining, section('known', 0, [bend, D, E], moved)], {
+          protect: [saved.id],
+        }),
+      TerritoryIdentityConflictError,
+    );
+  }
+  const reassigned = merge([saved, known], [section('known', 0, [D, E], moved)], {
+    protect: [saved.id],
+  });
+  assert.equal(reassigned.byId.get(known.id)?.estimatedHomes, 0);
+});
+
+test('reclassification never hides a section tied to saved outreach', () => {
+  const saved = section('s', 0, [A, D]);
+  const hidden = section('s', 4, [A, D], { activationKind: 'hidden' });
+  const visible = merge([saved], [hidden], { protect: [saved.id] });
+  assert.equal(visible.byId.get(saved.id)?.activationKind, 'automatic');
+  const returned = merge([], [hidden], { protect: [saved.id], archived: [saved] });
+  assert.equal(returned.byId.get(saved.id)?.activationKind, 'automatic');
+  assert.equal(merge([saved], [hidden]).segments[0].activationKind, 'hidden');
+});
+
+test('abnormally long source lines are compared without filling the search grid', () => {
+  const saved = section('s', 0, [A, D]);
+  const world = section('world', 0, [
+    [-179, -80],
+    [179, 80],
+  ]);
+  const halves = [section('s', 0, [A, at(0.5)]), section('s', 1, [at(0.5), D])];
+  const result = merge([saved, world], [world, ...halves], { protect: [saved.id, world.id] });
+  assert.deepEqual(result.ids, [saved.id, world.id]);
+});
