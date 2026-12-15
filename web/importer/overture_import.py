@@ -3,12 +3,14 @@ import json
 import math
 import re
 import sys
+import threading
+import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 
 ALWAYS_KEEP = {"residential", "living_street"}
@@ -38,7 +40,14 @@ FEMA_STRUCTURES_URL = (
 )
 FEMA_PAGE_SIZE = 2000
 MAX_SEGMENT_HOMES = 100
-OVERTURE_RELEASE = "2026-10-21.0"
+OVERTURE_STAC_URL = "https://stac.overturemaps.org"
+OVERTURE_DATA_URL = "s3://overturemaps-us-west-2/release"
+OVERTURE_RETENTION_DAYS = 60
+OVERTURE_RELEASE_WARNING_DAYS = 45
+MAX_RELEASE_CANDIDATES = 3
+SOURCE_SELECTION_SECONDS = 180
+SOURCE_REQUEST_SECONDS = 15
+MAX_SOURCE_METADATA_BYTES = 2 * 1024 * 1024
 TURN_SPLIT_DEGREES = 85
 EARTH_RADIUS_MILES = 3958.7613
 EARTH_RADIUS_METERS = EARTH_RADIUS_MILES * 1609.344
@@ -56,6 +65,76 @@ SUFFIXES = {
 }
 DISPLAY_SUFFIXES = {value: key.title() for key, value in SUFFIXES.items()}
 STAGE_PREFIX = "STREETLIGHT_STAGE:"
+SOURCE_PREFIX = "STREETLIGHT_SOURCE:"
+ERROR_PREFIX = "STREETLIGHT_ERROR:"
+RELEASE_PATTERN = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2})\.(0|[1-9][0-9]{0,3})"
+)
+SCHEMA_VERSION_PATTERN = re.compile(
+    r"v?(2\.(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3}))"
+)
+
+SEGMENT_DATASET = "theme=transportation/type=segment/*"
+ADDRESS_DATASET = "theme=addresses/type=*/*"
+BUILDING_DATASET = "theme=buildings/type=building/*"
+LAND_USE_DATASET = "theme=base/type=land_use/*"
+_TEXT = {"VARCHAR"}
+_NUMBER = {"DOUBLE", "FLOAT", "BIGINT", "INTEGER", "SMALLINT"}
+_COMMON_TYPES = {
+    "id": _TEXT,
+    "geometry": {"GEOMETRY", "GEOMETRY('OGC:CRS84')"},
+    "bbox.xmin": _NUMBER,
+    "bbox.xmax": _NUMBER,
+    "bbox.ymin": _NUMBER,
+    "bbox.ymax": _NUMBER,
+}
+# Every source field the importer reads or filters on, with the types it can handle.
+CONSUMED_TYPES = {
+    SEGMENT_DATASET: {
+        **_COMMON_TYPES,
+        "names.primary": _TEXT,
+        "subtype": _TEXT,
+        "class": _TEXT,
+        "connectors[1].connector_id": _TEXT,
+        "connectors[1].at": _NUMBER,
+    },
+    ADDRESS_DATASET: {
+        **_COMMON_TYPES,
+        "number": _TEXT,
+        "street": _TEXT,
+        "postal_city": _TEXT,
+        "postcode": _TEXT,
+        "unit": _TEXT,
+        "address_levels[1].value": _TEXT,
+    },
+    BUILDING_DATASET: {
+        **_COMMON_TYPES,
+        "subtype": _TEXT,
+        "class": _TEXT,
+        "height": _NUMBER,
+        "num_floors": _NUMBER,
+    },
+    LAND_USE_DATASET: {
+        **_COMMON_TYPES,
+        "names.primary": _TEXT,
+        "class": _TEXT,
+        "source_tags['residential']": _TEXT,
+    },
+}
+
+
+@dataclass(frozen=True)
+class OvertureSource:
+    release: str
+    schema_version: str
+
+
+class SourceError(Exception):
+    """A source failure whose message contains no raw provider text."""
+
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
 
 
 @dataclass(frozen=True)
@@ -71,6 +150,7 @@ class NormalizedImportResult:
     def process_payload(
         self,
         *,
+        source,
         center,
         radius_miles,
         completed_at,
@@ -78,7 +158,8 @@ class NormalizedImportResult:
         map_buildings,
     ):
         return {
-            "release": OVERTURE_RELEASE,
+            "release": source.release,
+            "schemaVersion": source.schema_version,
             "center": list(center),
             "radiusMiles": radius_miles,
             "completedAt": completed_at.isoformat(),
@@ -2072,7 +2153,12 @@ def enclosing_bbox(longitude: float, latitude: float, radius_miles: float):
     )
 
 
-def query_bbox(connection, path, west, south, east, north):
+def _dataset_path(release, dataset):
+    return f"{OVERTURE_DATA_URL}/{release}/{dataset}"
+
+
+def query_bbox(connection, path, west, south, east, north, limit=None):
+    limit_clause = f"LIMIT {limit:d}" if limit is not None else ""
     bbox_filter = """
         bbox.xmin <= ? AND bbox.xmax >= ?
         AND bbox.ymin <= ? AND bbox.ymax >= ?
@@ -2084,6 +2170,7 @@ def query_bbox(connection, path, west, south, east, north):
             SELECT id, names, class, connectors, ST_AsGeoJSON(geometry)
             FROM read_parquet('{path}', hive_partitioning = true)
             WHERE subtype = 'road' AND {bbox_filter}
+            {limit_clause}
             """,
             parameters,
         ).fetchall()
@@ -2112,6 +2199,7 @@ def query_bbox(connection, path, west, south, east, north):
             SELECT id, subtype, class, height, num_floors, ST_AsGeoJSON(geometry)
             FROM read_parquet('{path}', hive_partitioning = true)
             WHERE {bbox_filter}
+            {limit_clause}
             """,
             parameters,
         ).fetchall()
@@ -2135,6 +2223,7 @@ def query_bbox(connection, path, west, south, east, north):
           ST_AsGeoJSON(geometry)
         FROM read_parquet('{path}', hive_partitioning = true)
         WHERE street IS NOT NULL AND {bbox_filter}
+        {limit_clause}
         """,
         parameters,
     ).fetchall()
@@ -2179,20 +2268,25 @@ def _overture_connection(connection=None):
         connection.execute("SET s3_access_key_id=''")
         connection.execute("SET s3_secret_access_key=''")
         connection.execute("SET s3_session_token=''")
+        connection.execute("SET http_timeout=30")
         yield connection
     finally:
         connection.close()
 
 
 def download_features(
-    longitude: float, latitude: float, radius_miles: float, *, connection=None
+    longitude: float,
+    latitude: float,
+    radius_miles: float,
+    release: str,
+    *,
+    connection=None,
 ):
     west, south, east, north = enclosing_bbox(longitude, latitude, radius_miles)
     with _overture_connection(connection) as connection:
         segments = query_bbox(
             connection,
-            f"s3://overturemaps-us-west-2/release/{OVERTURE_RELEASE}/"
-            "theme=transportation/type=segment/*",
+            _dataset_path(release, SEGMENT_DATASET),
             west,
             south,
             east,
@@ -2200,8 +2294,7 @@ def download_features(
         )
         addresses = query_bbox(
             connection,
-            f"s3://overturemaps-us-west-2/release/{OVERTURE_RELEASE}/"
-            "theme=addresses/type=*/*",
+            _dataset_path(release, ADDRESS_DATASET),
             west,
             south,
             east,
@@ -2210,8 +2303,7 @@ def download_features(
         _report_stage("downloading_buildings")
         buildings = query_bbox(
             connection,
-            f"s3://overturemaps-us-west-2/release/{OVERTURE_RELEASE}/"
-            "theme=buildings/type=building/*",
+            _dataset_path(release, BUILDING_DATASET),
             west,
             south,
             east,
@@ -2220,50 +2312,329 @@ def download_features(
         return segments, addresses, buildings
 
 
+def query_apartment_areas(connection, path, west, south, east, north, limit=None):
+    limit_clause = f"LIMIT {limit:d}" if limit is not None else ""
+    rows = connection.execute(
+        f"""
+        SELECT id, names, source_tags, ST_AsGeoJSON(geometry)
+        FROM read_parquet('{path}', hive_partitioning = true)
+        WHERE class = 'residential'
+          AND lower(CAST(source_tags AS VARCHAR)) LIKE '%apartments%'
+          AND bbox.xmin <= ? AND bbox.xmax >= ?
+          AND bbox.ymin <= ? AND bbox.ymax >= ?
+        {limit_clause}
+        """,
+        [east, west, north, south],
+    ).fetchall()
+    return [
+        {
+            "id": source_id,
+            "properties": {"names": names, "source_tags": source_tags},
+            "geometry": json.loads(geometry),
+        }
+        for source_id, names, source_tags, geometry in rows
+        if (_source_tag_value(source_tags, "residential") or "").casefold()
+        == "apartments"
+    ]
+
+
 def download_apartment_areas(
     longitude: float,
     latitude: float,
     radius_miles: float,
+    release: str,
     *,
     connection=None,
 ):
-    west, south, east, north = enclosing_bbox(longitude, latitude, radius_miles)
     with _overture_connection(connection) as connection:
-        rows = connection.execute(
-            f"""
-            SELECT id, names, source_tags, ST_AsGeoJSON(geometry)
-            FROM read_parquet(
-              's3://overturemaps-us-west-2/release/{OVERTURE_RELEASE}/theme=base/type=land_use/*',
-              hive_partitioning = true
-            )
-            WHERE class = 'residential'
-              AND lower(CAST(source_tags AS VARCHAR)) LIKE '%apartments%'
-              AND bbox.xmin <= ? AND bbox.xmax >= ?
-              AND bbox.ymin <= ? AND bbox.ymax >= ?
-            """,
-            [east, west, north, south],
-        ).fetchall()
-        return [
-            {
-                "id": source_id,
-                "properties": {"names": names, "source_tags": source_tags},
-                "geometry": json.loads(geometry),
-            }
-            for source_id, names, source_tags, geometry in rows
-            if (_source_tag_value(source_tags, "residential") or "").casefold()
-            == "apartments"
-        ]
+        return query_apartment_areas(
+            connection,
+            _dataset_path(release, LAND_USE_DATASET),
+            *enclosing_bbox(longitude, latitude, radius_miles),
+        )
 
 
-def download_overture_features(longitude: float, latitude: float, radius_miles: float):
+def download_overture_features(
+    longitude: float, latitude: float, radius_miles: float, release: str
+):
     with _overture_connection() as connection:
         features = download_features(
-            longitude, latitude, radius_miles, connection=connection
+            longitude, latitude, radius_miles, release, connection=connection
         )
         apartment_areas = download_apartment_areas(
-            longitude, latitude, radius_miles, connection=connection
+            longitude, latitude, radius_miles, release, connection=connection
         )
         return (*features, apartment_areas)
+
+
+def _source_error(error, subject):
+    """Classify a failure without importing DuckDB or repeating provider text."""
+    if isinstance(error, SourceError):
+        return error
+    if isinstance(error, ImportError):
+        raise error
+    names = {item.__name__ for item in type(error).__mro__}
+    status = getattr(error, "status_code", getattr(error, "code", None))
+    detail = type(error).__name__
+    if names & {"HTTPException", "HTTPError"}:
+        if isinstance(status, int) and status > 0:
+            detail = f"HTTP {status}"
+            missing = 300 <= status < 400 or status in {403, 404, 410}
+        else:
+            missing = False
+        kind = "unavailable" if missing else "transient"
+    elif "IOException" in names and "No files found" in str(error):
+        kind, detail = "unavailable", "no files found"
+    elif names & {
+        "ConnectionException",
+        "InterruptException",
+        "IOException",
+        "OSError",
+        "OutOfMemoryException",
+    }:
+        kind = "transient"
+    else:
+        kind = "incompatible"
+    return SourceError(kind, f"{subject}: {detail}")
+
+
+class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+def _fetch_source_metadata(path, deadline, open_url=None):
+    open_url = open_url or urllib.request.build_opener(_RejectRedirects).open
+    request = urllib.request.Request(
+        f"{OVERTURE_STAC_URL}/{path}",
+        headers={"User-Agent": "Streetlight/1.0 (territory import)"},
+    )
+    body = bytearray()
+    try:
+        with open_url(request, timeout=SOURCE_REQUEST_SECONDS) as response:
+            while chunk := response.read1(65536):
+                body.extend(chunk)
+                if len(body) > MAX_SOURCE_METADATA_BYTES:
+                    raise SourceError("incompatible", f"{path}: metadata is too large")
+                if time.monotonic() > deadline:
+                    raise SourceError("transient", f"{path}: metadata timed out")
+            if getattr(response, "length", None):
+                raise SourceError("transient", f"{path}: metadata was truncated")
+    except Exception as error:
+        raise _source_error(error, path) from None
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        payload = None
+    if not isinstance(payload, dict):
+        raise SourceError("incompatible", f"{path}: metadata is not a JSON object")
+    return payload
+
+
+def _release_date(release):
+    match = RELEASE_PATTERN.fullmatch(release)
+    if not match:
+        return None
+    try:
+        return date.fromisoformat(match[1])
+    except ValueError:
+        return None
+
+
+def _published_releases(catalog):
+    """Return valid release IDs, newest first; catalog links are never followed."""
+    links = catalog.get("links")
+    if not isinstance(links, list):
+        raise SourceError("incompatible", "catalog.json: release links are missing")
+    releases = set()
+    for link in links:
+        if not isinstance(link, dict) or link.get("rel") != "child":
+            continue
+        href = link.get("href")
+        if not isinstance(href, str):
+            continue
+        release = href.removeprefix(f"{OVERTURE_STAC_URL}/").removesuffix(
+            "/catalog.json"
+        )
+        if (
+            href == f"{OVERTURE_STAC_URL}/{release}/catalog.json"
+            and _release_date(release) is not None
+        ):
+            releases.add(release)
+    if not releases:
+        raise SourceError("unavailable", "catalog.json: no valid releases are listed")
+    return sorted(
+        releases,
+        key=lambda release: (_release_date(release), int(release.split(".")[1])),
+        reverse=True,
+    )
+
+
+def _release_source(release, metadata):
+    if metadata.get("id") != release or metadata.get("release:version") != release:
+        raise SourceError("incompatible", f"{release}: release metadata does not match")
+    schema_version = metadata.get("schema:version")
+    match = (
+        SCHEMA_VERSION_PATTERN.fullmatch(schema_version)
+        if isinstance(schema_version, str)
+        else None
+    )
+    if not match:
+        raise SourceError("incompatible", f"{release}: schema version is not 2.x")
+    return OvertureSource(release, match[1])
+
+
+def _check_dataset(connection, release, dataset):
+    """Check consumed types, then decode one row with the production projection."""
+    pattern = _dataset_path(release, dataset)
+    path = connection.execute(f"SELECT min(file) FROM glob('{pattern}')").fetchone()[0]
+    if path is None:
+        raise SourceError("unavailable", f"{release} {dataset}: no files found")
+    if not path.startswith(f"{OVERTURE_DATA_URL}/{release}/") or not re.fullmatch(
+        r"[A-Za-z0-9:/._=-]+", path
+    ):
+        raise SourceError("incompatible", f"{release} {dataset}: unexpected file path")
+    fields = CONSUMED_TYPES[dataset]
+    described = connection.execute(
+        f"DESCRIBE SELECT {', '.join(fields)} "
+        f"FROM read_parquet('{path}', hive_partitioning = true)"
+    ).fetchall()
+    for (field, accepted), row in zip(fields.items(), described, strict=True):
+        if row[1] not in accepted:
+            raise SourceError(
+                "incompatible", f"{release} {dataset}: {field} has an unsupported type"
+            )
+    world = (-180, -90, 180, 90)
+    if dataset == LAND_USE_DATASET:
+        # A valid land-use file may contain no explicit apartment areas.
+        query_apartment_areas(connection, path, *world, limit=1)
+    elif not query_bbox(connection, path, *world, limit=1):
+        raise SourceError("incompatible", f"{release} {dataset}: no usable rows")
+
+
+def _preflight_release(connection, release, deadline):
+    cursors = [connection.cursor() for _ in CONSUMED_TYPES]
+
+    finished = threading.Event()
+
+    def enforce_deadline():
+        # Repeat so an interrupt that lands between two queries is not lost.
+        delay = max(0, deadline - time.monotonic())
+        while not finished.wait(delay):
+            for cursor in cursors:
+                cursor.interrupt()
+            delay = 1
+
+    def check(cursor, dataset):
+        try:
+            _check_dataset(cursor, release, dataset)
+        except Exception as error:
+            return _source_error(error, f"{release} {dataset}")
+        return None
+
+    watcher = threading.Thread(target=enforce_deadline, daemon=True)
+    watcher.start()
+    try:
+        with ThreadPoolExecutor(max_workers=len(cursors)) as checks:
+            errors = [
+                error
+                for error in checks.map(check, cursors, CONSUMED_TYPES)
+                if error is not None
+            ]
+    finally:
+        finished.set()
+        watcher.join()
+        for cursor in cursors:
+            cursor.close()
+    # One definite incompatibility settles the release even if another check timed out.
+    errors.sort(key=lambda error: error.kind == "transient")
+    if errors:
+        raise errors[0]
+
+
+def select_source(*, open_url=None, connection=None):
+    """Return the newest compatible source and the newer releases it skipped.
+
+    Only incompatible or missing releases fall back. A transient failure stops the
+    selection so a brief outage cannot silently choose older geography.
+    """
+    deadline = time.monotonic() + SOURCE_SELECTION_SECONDS
+    releases = _published_releases(
+        _fetch_source_metadata("catalog.json", deadline, open_url)
+    )
+    skipped = []
+    try:
+        with _overture_connection(connection) as connection:
+            for release in releases[:MAX_RELEASE_CANDIDATES]:
+                try:
+                    source = _release_source(
+                        release,
+                        _fetch_source_metadata(
+                            f"{release}/catalog.json", deadline, open_url
+                        ),
+                    )
+                    _preflight_release(connection, release, deadline)
+                except SourceError as error:
+                    if error.kind == "transient":
+                        raise
+                    skipped.append(error)
+                    print(
+                        f"WARNING: skipped Overture {release} ({error.kind}): {error}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
+                print(
+                    f"{SOURCE_PREFIX}{source.release}:{source.schema_version}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return source, skipped
+    except Exception as error:
+        raise _source_error(error, "Overture query runtime") from None
+    kinds = {error.kind for error in skipped}
+    raise SourceError(
+        "incompatible" if "incompatible" in kinds else "unavailable",
+        f"none of the newest {len(skipped)} Overture releases can be imported",
+    )
+
+
+def report_source_error(error):
+    print(f"Overture source failed ({error.kind}): {error}", file=sys.stderr)
+    print(f"{ERROR_PREFIX}{error.kind}", file=sys.stderr, flush=True)
+
+
+def check_source(select=select_source, today=None):
+    """Print source health and return a process exit code."""
+    try:
+        with redirect_stdout(sys.stderr):
+            source, skipped = select()
+    except SourceError as error:
+        report_source_error(error)
+        print(f"AT RISK: no Overture release could be selected ({error.kind}).")
+        return 1
+    today = today or datetime.now(timezone.utc).date()
+    released = _release_date(source.release)
+    age = (today - released).days
+    expires = released + timedelta(days=OVERTURE_RETENTION_DAYS)
+    remaining = (expires - today).days
+    print(f"Selected Overture {source.release} (schema {source.schema_version}).")
+    print(
+        f"Age: {age} days. Public retention ends around {expires.isoformat()} "
+        + (f"({remaining} days left)." if remaining >= 0 else "(already passed).")
+    )
+    for error in skipped:
+        print(f"WARNING: newer release {error.kind}: {error}")
+    if skipped:
+        print("WARNING: imports are using an older fallback release.")
+    if age >= OVERTURE_RELEASE_WARNING_DAYS:
+        print(
+            f"WARNING: the selected release is at least "
+            f"{OVERTURE_RELEASE_WARNING_DAYS} days old."
+        )
+    at_risk = bool(skipped) or age >= OVERTURE_RELEASE_WARNING_DAYS
+    print("AT RISK" if at_risk else "OK")
+    return 1 if at_risk else 0
 
 
 def download_fema_features(
@@ -2336,17 +2707,35 @@ def main(
     argv=None,
     download=download_overture_features,
     download_fema=download_fema_features,
+    select=select_source,
 ):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--longitude", type=_finite_float, required=True)
-    parser.add_argument("--latitude", type=_finite_float, required=True)
-    parser.add_argument("--radius-miles", type=_positive_float, required=True)
+    parser.add_argument("--longitude", type=_finite_float)
+    parser.add_argument("--latitude", type=_finite_float)
+    parser.add_argument("--radius-miles", type=_positive_float)
+    parser.add_argument(
+        "--check-source",
+        action="store_true",
+        help="check the live Overture source without importing a territory",
+    )
     args = parser.parse_args(argv)
+    territory = (args.longitude, args.latitude, args.radius_miles)
+    if args.check_source:
+        if any(value is not None for value in territory):
+            parser.error("--check-source does not accept a territory")
+        return check_source(select)
+    if any(value is None for value in territory):
+        parser.error("--longitude, --latitude, and --radius-miles are required")
     if not -180 <= args.longitude <= 180 or not -90 <= args.latitude <= 90:
         parser.error("coordinates are out of range")
 
     with redirect_stdout(sys.stderr):
         _report_stage("downloading_streets")
+        try:
+            source, _ = select()
+        except SourceError as error:
+            report_source_error(error)
+            return 1
         with ThreadPoolExecutor(max_workers=1) as downloads:
             fema_download = downloads.submit(
                 download_fema,
@@ -2354,11 +2743,13 @@ def main(
                 args.latitude,
                 args.radius_miles,
             )
-            roads, addresses, buildings, apartment_areas = download(
-                args.longitude,
-                args.latitude,
-                args.radius_miles,
-            )
+            try:
+                roads, addresses, buildings, apartment_areas = download(
+                    *territory, source.release
+                )
+            except Exception as error:
+                report_source_error(_source_error(error, f"{source.release} download"))
+                return 1
             try:
                 fema_buildings = fema_download.result()
             except (OSError, TimeoutError, ValueError, RuntimeError) as error:
@@ -2381,6 +2772,7 @@ def main(
     print(
         json.dumps(
             normalized.process_payload(
+                source=source,
                 center=(args.longitude, args.latitude),
                 radius_miles=args.radius_miles,
                 completed_at=datetime.now(timezone.utc),
@@ -2392,7 +2784,8 @@ def main(
             separators=(",", ":"),
         )
     )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
