@@ -28,6 +28,7 @@ const browserModules = {
   scheduler: packageFile('scheduler', 'cjs/scheduler.development.js', fromDom),
   'maplibre-gl': packageFile('maplibre-gl', 'dist/maplibre-gl.js'),
   WorkspaceMap: source('./WorkspaceMap.tsx'),
+  OpenProgressMap: source('./OpenProgressMap.tsx'),
   ...Object.fromEntries(
     [
       'coverage',
@@ -76,11 +77,18 @@ const browserScript = `
     return cache[name].exports;
   };
   window.mountMap = (data, camera) => new Promise((resolve) => {
+    const { createElement, Fragment } = load('react');
     load('react-dom/client').createRoot(document.getElementById('root')).render(
-      load('react').createElement(load('WorkspaceMap').WorkspaceMap, {
-        apiKey: '', camera, data, mapType: 'roadmap',
-        onCameraChange() {}, onLifecycleChange: (lifecycle) => lifecycle && resolve(lifecycle),
-      }),
+      createElement(Fragment, null,
+        createElement(load('WorkspaceMap').WorkspaceMap, {
+          apiKey: '', camera, data, mapType: 'roadmap',
+          onCameraChange() {}, onLifecycleChange: (lifecycle) => lifecycle && resolve(lifecycle),
+        }),
+        // Without a lifecycle this renders only the legend.
+        createElement(load('OpenProgressMap').OpenProgressMap, {
+          active: true, lifecycle: null, showLegend: true,
+        }),
+      ),
     );
   });
 `;
@@ -103,10 +111,12 @@ async function pdfImages(bytes) {
     );
 }
 
-test('a printed map keeps its rendered streets instead of a blank canvas', async (t) => {
+test('a printed map keeps its rendered streets clear of the legend and credits', async (t) => {
   const browser = await chromium.launch({ headless: true });
   t.after(() => browser.close());
-  const page = await browser.newPage({ viewport: { width: 900, height: 600 } });
+  const page = await browser.newPage({ viewport: { width: 1056, height: 816 } });
+  // Browser startup and map loading slow down beside a build. Match the app's print budget.
+  page.setDefaultTimeout(120_000);
   await page.route('**/*', (route) => {
     const { hostname, pathname } = new URL(route.request().url());
     const headers = { 'access-control-allow-origin': '*' };
@@ -124,7 +134,8 @@ test('a printed map keeps its rendered streets instead of a blank canvas', async
     return route.fulfill({ headers, contentType: 'application/x-protobuf', body: '' });
   });
   await page.setContent(
-    `<style>${styles}</style><div id="root" style="position:relative;height:600px"></div>`,
+    // The map frame on a landscape letter progress print.
+    `<style>${styles}</style><div id="root" style="position:relative;width:672px;height:748px"></div>`,
   );
   await page.addScriptTag({ content: browserScript });
   await page.evaluate(async () => {
@@ -168,6 +179,13 @@ test('a printed map keeps its rendered streets instead of a blank canvas', async
         [0.02, 0.01],
       ],
     };
+    const tallStreet = {
+      type: 'LineString',
+      coordinates: [
+        [0.02, -0.03],
+        [0.02, 0.03],
+      ],
+    };
     lifecycle.present({
       kind: 'progress',
       animated: false,
@@ -191,11 +209,24 @@ test('a printed map keeps its rendered streets instead of a blank canvas', async
             estimatedHomes: 10,
             geometry: street,
           },
+          {
+            id: 'segment-two',
+            kind: 'street',
+            streetKey: 'second street',
+            completedOn: '2026-01-02',
+            estimatedHomes: 10,
+            geometry: tallStreet,
+          },
         ],
       },
-      workspace: { center, segments: [{ geometry: street }], apartmentComplexes: [] },
+      workspace: {
+        center,
+        segments: [{ geometry: street }, { geometry: tallStreet }],
+        apartmentComplexes: [],
+      },
     });
-    await lifecycle.whenSettled(AbortSignal.timeout(20_000));
+    // The component bounds this wait at 120 seconds, as it does for a real print.
+    await lifecycle.whenSettled(new AbortController().signal);
     // The print dialog opens after the settled frame has been composited.
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   });
@@ -221,4 +252,42 @@ test('a printed map keeps its rendered streets instead of a blank canvas', async
     completedPixels > 500,
     `the printed map has ${completedPixels} completed-street pixels`,
   );
+
+  await page.emulateMedia({ media: 'print' });
+  const { streets, overlays } = await page.evaluate(() => {
+    const map = document.querySelector('.maplibregl-canvas');
+    const copy = document.createElement('canvas');
+    copy.width = map.width;
+    copy.height = map.height;
+    const context = copy.getContext('2d');
+    context.drawImage(map, 0, 0);
+    const { data } = context.getImageData(0, 0, copy.width, copy.height);
+    const frame = map.getBoundingClientRect();
+    const streets = [];
+    for (let index = 0; index < data.length; index += 4) {
+      if (
+        Math.abs(data[index] - 0xd7) < 12 &&
+        Math.abs(data[index + 1] - 0x9b) < 12 &&
+        Math.abs(data[index + 2] - 0x2b) < 12
+      ) {
+        const pixel = index / 4;
+        streets.push([
+          frame.left + ((pixel % copy.width) * frame.width) / copy.width,
+          frame.top + (Math.floor(pixel / copy.width) * frame.height) / copy.height,
+        ]);
+      }
+    }
+    const overlays = ['.progress-map-legend', '.workspace-map-attribution'].map((selector) => {
+      const { left, top, right, bottom } = document.querySelector(selector).getBoundingClientRect();
+      return { selector, left, top, right, bottom };
+    });
+    return { streets, overlays };
+  });
+  assert.ok(streets.length > 500, `the map has ${streets.length} completed-street pixels`);
+  for (const { selector, left, top, right, bottom } of overlays) {
+    const columns = streets.filter(([x]) => x >= left && x <= right);
+    assert.ok(columns.length > 0, `no completed street lines up with ${selector}`);
+    const covered = columns.filter(([, y]) => y >= top && y <= bottom);
+    assert.equal(covered.length, 0, `${selector} covers completed streets`);
+  }
 });

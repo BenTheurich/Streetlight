@@ -1328,7 +1328,12 @@ export function createMapOverlayLifecycle({
             [center[0] - longitudeRadius, center[1] - latitudeRadius],
             [center[0] + longitudeRadius, center[1] + latitudeRadius],
           ],
-          { duration: 0, maxZoom: 16, padding: 24 },
+          {
+            duration: 0,
+            maxZoom: 16,
+            // Clear the legend and the two-line credits. Equal insets keep the church centered.
+            padding: { top: 96, right: 24, bottom: 96, left: 24 },
+          },
         );
         progressPrintFocusKey = focusKey;
       }

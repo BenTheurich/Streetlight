@@ -1169,7 +1169,11 @@ test('print progress centers the church and fits every reached street', async ()
         [-3, -4],
         [3, 4],
       ],
-      options: { duration: 0, maxZoom: 16, padding: 24 },
+      options: {
+        duration: 0,
+        maxZoom: 16,
+        padding: { top: 96, right: 24, bottom: 96, left: 24 },
+      },
     },
   ]);
   const releaseAdmin = lifecycle.present({ ...presentation, fitForPrint: false });
