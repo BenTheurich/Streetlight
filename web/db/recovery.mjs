@@ -1,9 +1,9 @@
-import { existsSync, linkSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdtempSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
-function inspectCopy(database) {
+export function inspectDatabase(database) {
   const integrity = database.prepare('PRAGMA integrity_check').all();
   if (integrity.length !== 1 || integrity[0].integrity_check !== 'ok') {
     throw new Error('Database integrity check failed');
@@ -28,7 +28,8 @@ function inspectCopy(database) {
   );
 }
 
-export async function copyDatabase(sourceFilename, destinationFilename) {
+// validate receives the staged copy and can throw to prevent it from being published.
+export async function copyDatabase(sourceFilename, destinationFilename, { validate } = {}) {
   if (!sourceFilename || !destinationFilename) {
     throw new Error('Explicit source and new destination database paths are required');
   }
@@ -40,7 +41,7 @@ export async function copyDatabase(sourceFilename, destinationFilename) {
     }
   }
 
-  const source = new DatabaseSync(sourcePath, { readOnly: true });
+  const source = new DatabaseSync(sourcePath, { readOnly: true, timeout: 5_000 });
   let directory;
   try {
     directory = mkdtempSync(path.join(path.dirname(destinationPath), '.streetlight-recovery-'));
@@ -51,10 +52,13 @@ export async function copyDatabase(sourceFilename, destinationFilename) {
     try {
       // Publish a standalone database file even when the source uses WAL.
       copy.exec('PRAGMA journal_mode = DELETE');
-      counts = inspectCopy(copy);
+      counts = inspectDatabase(copy);
+      validate?.(copy, counts);
     } finally {
       copy.close();
     }
+    // SQLite creates files with the default umask; snapshots hold church and administrator data.
+    chmodSync(stagedPath, 0o600);
     // A same-filesystem hard link publishes the complete file without replacing any path.
     linkSync(stagedPath, destinationPath);
     return { source: sourcePath, destination: destinationPath, integrity: 'ok', counts };
