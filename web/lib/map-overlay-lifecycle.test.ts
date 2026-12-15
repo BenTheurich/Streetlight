@@ -838,6 +838,99 @@ test('territory intent owns road suppression, direct selection, and box selectio
   lifecycle.dispose();
 });
 
+test('setup before the first import keeps basemap roads and frames the draft boundary', async () => {
+  const lifecycle = createMapOverlayLifecycle({ onStatus() {} });
+  const adapter = new TestMapAdapter();
+  adapter.layers.set('base-road', { id: 'base-road', type: 'line', source: 'openmaptiles' });
+  adapter.renderedLayers = [
+    { id: 'base-road', type: 'line', source: 'openmaptiles', sourceLayer: 'transportation' },
+  ];
+  const draft: Extract<WorkspaceMapPresentation, { kind: 'territory' }> = {
+    kind: 'territory',
+    visible: true,
+    interactive: true,
+    center: [0, 0],
+    radiusMiles: 1,
+    boundaryShape: 'square',
+    segments: [],
+    apartments: [],
+    mutationLocked: false,
+    selectedSegmentIds: [],
+    roadFocusRequest: null,
+    showHiddenRoads: false,
+    boxSelectionArmed: false,
+    onBoxSelectionComplete() {},
+    onSelectSegments() {},
+    onSelectApartment() {},
+    groupingMemberIds: null,
+    onToggleApartmentMember() {},
+    selectedApartmentId: null,
+    selectedApartmentPosition: null,
+    apartmentSelectionSource: null,
+  };
+  const roadsVisible = () => adapter.layers.get('base-road')?.visible !== false;
+  lifecycle.present(draft);
+  lifecycle.attach(adapter);
+  await turn();
+
+  assert.equal(roadsVisible(), true);
+  const [[west, south], [east, north]] = adapter.fits[0].bounds as [
+    [number, number],
+    [number, number],
+  ];
+  for (const edge of [-west, -south, east, north]) assert(Math.abs(edge - 1 / 69.1) < 0.0005);
+  assert.deepEqual(adapter.fits[0].options, { duration: 0, padding: 48 });
+
+  // Ordinary edits and tool switches leave the administrator's camera alone.
+  lifecycle.present({ ...draft, showHiddenRoads: true });
+  lifecycle.present({ ...draft, visible: false, interactive: false });
+  lifecycle.present(draft);
+  assert.equal(adapter.fits.length, 1);
+
+  lifecycle.present({ ...draft, radiusMiles: 2 });
+  lifecycle.present({ ...draft, radiusMiles: 2, boundaryShape: 'circle' });
+  lifecycle.present({ ...draft, radiusMiles: 2, boundaryShape: 'circle', center: [1, 1] });
+  assert.equal(adapter.fits.length, 4);
+  assert.deepEqual(adapter.eases, []);
+
+  // Imported roads replace the basemap's, and later edits keep the existing camera behavior.
+  const imported = {
+    ...draft,
+    segments: [
+      {
+        id: 'segment-one',
+        sourceSegmentId: 'source-one',
+        roadGroupId: 'road-one',
+        roadClass: 'residential',
+        streetName: 'Main Street',
+        geometry: {
+          type: 'LineString' as const,
+          coordinates: [
+            [0, 0],
+            [0.01, 0],
+          ] as Array<[number, number]>,
+        },
+        estimatedHomes: 10,
+        activationKind: 'automatic' as const,
+        active: true,
+        withinBoundary: true,
+        manuallyExcluded: false,
+        eligible: true,
+        excludedReason: null,
+      },
+    ],
+  };
+  lifecycle.present({ ...imported, center: [1, 1] });
+  assert.equal(roadsVisible(), false);
+  lifecycle.present({ ...imported, center: [1, 1], radiusMiles: 3 });
+  assert.equal(adapter.fits.length, 4);
+  assert.deepEqual(adapter.eases, []);
+  lifecycle.present(imported);
+  assert.equal(adapter.fits.length, 4);
+  assert.deepEqual(adapter.eases, [{ center: [0, 0] }]);
+  lifecycle.dispose();
+});
+
 test('stale readiness from a detached map cannot publish into either map epoch', async () => {
   let releaseFirst = () => {};
   const first = new TestMapAdapter();

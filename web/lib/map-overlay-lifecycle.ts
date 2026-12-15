@@ -367,6 +367,7 @@ export function createMapOverlayLifecycle({
       | { type: 'Point'; coordinates: Position };
   }> = [];
   let territoryCenter: Position | null = null;
+  let territoryDraftFitKey = '';
   let suppressedRoadLayerIds: string[] = [];
   let roadSourceOwner: 'coverage' | 'territory' | null = null;
   let roadSelectedIds = new Set<string>();
@@ -848,7 +849,10 @@ export function createMapOverlayLifecycle({
       labels,
     );
     setVisible(current, TERRITORY_LAYERS, true);
-    suppressBaseRoads(current);
+    // Before the first import there are no Streetlight roads to replace the basemap's.
+    const awaitingImport = value.segments.length === 0;
+    if (awaitingImport) restoreRoadLayers(current);
+    else suppressBaseRoads(current);
     const boundary = territoryBoundary(value.center, value.radiusMiles, value.boundaryShape);
     current.setSourceData('territory-boundary-fill', {
       type: 'Feature',
@@ -964,7 +968,14 @@ export function createMapOverlayLifecycle({
       mapMarkerStyle.outlineWidth,
     ]);
 
-    if (
+    const draftFitKey = `${value.boundaryShape}:${value.radiusMiles}:${value.center.join(',')}`;
+    if (awaitingImport) {
+      if (draftFitKey !== territoryDraftFitKey) {
+        const bounds = positionBounds(boundary.coordinates[0]);
+        if (bounds) current.fitBounds(bounds, { duration: 0, padding: 48 });
+        territoryDraftFitKey = draftFitKey;
+      }
+    } else if (
       territoryCenter &&
       (territoryCenter[0] !== value.center[0] || territoryCenter[1] !== value.center[1])
     ) {

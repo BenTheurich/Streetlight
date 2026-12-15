@@ -3746,8 +3746,17 @@ button.secondary.progress-presentation-exit:is(:hover, :focus-visible) {
   font-weight: 800;
 }
 
+.church-onboarding button[type="submit"]:not(:disabled):hover {
+  background: white;
+}
+
 .church-onboarding button:disabled {
   opacity: 0.65;
+}
+
+.church-onboarding .field-error {
+  color: #ffb4a6;
+  font-size: 0.85rem;
 }
 
 @media (max-width: 1024px) {
