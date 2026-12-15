@@ -258,6 +258,150 @@ for (const failure of [
   });
 }
 
+test('onboarding offers manual entry when no suggestion matches', async (t) => {
+  const page = await mountOnboarding(t);
+  await page.evaluate(() => window.selectAddress('Old address', 'pending'));
+  await page.getByRole('button', { name: 'Enter address manually' }).click();
+  const address = page.getByRole('textbox', { name: 'Church or address' });
+  await address.waitFor();
+  assert.equal(await address.evaluate((input) => input === document.activeElement), true);
+  await address.fill('123 Full Street, Sample City, CA');
+  await page.evaluate(() => window.finishDetails());
+  await page.evaluate(() => {
+    const submit = window.fetch;
+    window.fetch = async (...request) => {
+      await submit(...request);
+      throw new TypeError('Failed to fetch');
+    };
+  });
+  await page.getByRole('button', { name: 'Continue to Region Setup' }).click();
+  await page.getByRole('alert').filter({ hasText: 'Could not reach Streetlight.' }).waitFor();
+  assert.equal(
+    (await page.evaluate(() => window.submissions))[0].address,
+    '123 Full Street, Sample City, CA',
+  );
+  assert.equal(await address.inputValue(), '123 Full Street, Sample City, CA');
+});
+
+for (const failure of ['none', 'initialization', 'details', 'gmp-error']) {
+  test(`Region Setup permits manual address lookup with suggestion failure: ${failure}`, async (t) => {
+    const browser = await chromium.launch({ headless: true });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.setContent('<div id="root"></div>');
+    await page.addScriptTag({ content: progressBrowserScript });
+    await page.evaluate(async (failure) => {
+      const { createElement, useSyncExternalStore } = window.fixtureRequire('react');
+      const { createRoot } = window.fixtureRequire('react-dom/client');
+      const { createRegionSetupWorkflow } = window.fixtureRequire('@/lib/region-setup-workflow');
+      const { TerritoryEditor } = window.fixtureRequire('./TerritoryEditor');
+      class FakeAutocomplete extends HTMLElement {}
+      customElements.define('fake-autocomplete', FakeAutocomplete);
+      window.google = {
+        maps: {
+          importLibrary: async () => {
+            if (failure === 'initialization') throw new Error('Places unavailable');
+            return { PlaceAutocompleteElement: FakeAutocomplete };
+          },
+        },
+      };
+      let lookups = 0;
+      const workflow = createRegionSetupWorkflow({
+        initialSetup: true,
+        onAccepted: async () => {},
+        onLeaveReady() {},
+        transport: {
+          loadTerritory: async () =>
+            Response.json({
+              id: 'region',
+              churchName: 'Sample Church',
+              name: 'Outreach Region',
+              originAddress: '1 Sample Road',
+              center: [-117.15, 33.5],
+              radiusMiles: 1,
+              boundaryShape: 'circle',
+              apartmentSites: [],
+              apartmentComplexes: [],
+              segments: [],
+              totals: { allSegments: 0, eligibleSegments: 0, allHomes: 0, eligibleHomes: 0 },
+              import: {
+                kind: 'overture',
+                release: null,
+                center: null,
+                radiusMiles: null,
+                completedAt: null,
+                normalizerVersion: null,
+                quality: null,
+              },
+            }),
+          observeImport: async () => Response.json({ job: null, workspace: null }),
+          resolveAddress: async () => {
+            lookups += 1;
+            return lookups === 1
+              ? Response.json({ error: 'Could not resolve that church address' }, { status: 422 })
+              : Response.json({ formattedAddress: '2 Sample Road', center: [-117.14, 33.51] });
+          },
+        },
+      });
+      workflow.start();
+      function App() {
+        const view = useSyncExternalStore(workflow.subscribe, workflow.getSnapshot);
+        return view.kind === 'ready'
+          ? createElement(TerritoryEditor, {
+              active: true,
+              mapVisible: false,
+              lifecycle: null,
+              overlayRoot: null,
+              mapsApiKey: 'fake-key',
+              onReturnToSetup() {},
+              onStay() {},
+              onViewChange() {},
+              pendingLeave: false,
+              view,
+              workflow,
+            })
+          : null;
+      }
+      createRoot(document.querySelector('#root')).render(createElement(App));
+    }, failure);
+    await page.getByRole('button', { name: 'Change', exact: true }).click();
+    if (failure === 'none') {
+      await page.getByRole('button', { name: 'Enter address manually' }).click();
+    } else {
+      if (failure !== 'initialization') {
+        await page.locator('fake-autocomplete').waitFor({ state: 'attached' });
+        await page.evaluate((failure) => {
+          const toPlace = () => ({
+            fetchFields: async () => {
+              throw new Error('Details unavailable');
+            },
+          });
+          document
+            .querySelector('fake-autocomplete')
+            .dispatchEvent(
+              failure === 'details'
+                ? Object.assign(new Event('gmp-select'), { placePrediction: { toPlace } })
+                : new Event('gmp-error'),
+            );
+        }, failure);
+      }
+      await page.getByRole('alert').filter({ hasText: 'Address search is unavailable.' }).waitFor();
+    }
+    const address = page.getByRole('textbox', { name: 'Church or address' });
+    await address.fill('Nowhere');
+    await page.getByRole('button', { name: 'Look up' }).click();
+    await page
+      .getByRole('alert')
+      .filter({ hasText: 'Could not resolve that church address' })
+      .waitFor();
+    await address.fill('2 Sample Road');
+    assert.equal(await page.getByRole('alert').count(), 0);
+    await page.getByRole('button', { name: 'Look up' }).click();
+    await page.getByRole('button', { name: 'Use this address' }).click();
+    assert.equal(await page.locator('.address-card strong').textContent(), '2 Sample Road');
+  });
+}
+
 for (const coverageFails of [false, true]) {
   test(`first region save unlocks the mounted workspace when coverage ${coverageFails ? 'fails' : 'succeeds'}`, async (t) => {
     const browser = await chromium.launch({ headless: true });

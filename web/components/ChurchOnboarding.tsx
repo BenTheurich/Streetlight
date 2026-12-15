@@ -17,6 +17,7 @@ export function ChurchOnboarding({
   timeZones: string[];
 }) {
   const placeSearchRef = useRef<HTMLDivElement>(null);
+  const focusManualAddressRef = useRef(false);
   const [address, setAddress] = useState('');
   const [placeSearchFailed, setPlaceSearchFailed] = useState(!mapsApiKey);
   const [timeZone, setTimeZone] = useState(initialTimeZone);
@@ -30,7 +31,7 @@ export function ChurchOnboarding({
 
   useEffect(() => {
     const container = placeSearchRef.current;
-    if (!mapsApiKey || !container) return;
+    if (!mapsApiKey || placeSearchFailed || !container) return;
     let disposed = false;
     let selectionVersion = 0;
 
@@ -82,7 +83,7 @@ export function ChurchOnboarding({
       disposed = true;
       container.replaceChildren();
     };
-  }, [mapsApiKey]);
+  }, [mapsApiKey, placeSearchFailed]);
 
   return (
     <main className="church-onboarding">
@@ -116,15 +117,16 @@ export function ChurchOnboarding({
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify(Object.fromEntries(new FormData(event.currentTarget))),
               });
-              const result = (await response.json()) as { error?: string };
-              if (!response.ok) throw new Error(result.error || 'Could not begin setup');
-              window.location.reload();
-            } catch (submitError) {
-              setError(
-                submitError instanceof Error ? submitError.message : 'Could not begin setup',
-              );
-              setBusy(false);
+              if (response.ok) {
+                window.location.reload();
+                return;
+              }
+              const result = (await response.json().catch(() => null)) as { error?: string } | null;
+              setError(result?.error || 'Streetlight could not begin setup. Try again.');
+            } catch {
+              setError('Could not reach Streetlight. Check your connection and try again.');
             }
+            setBusy(false);
           }}
         >
           <label>
@@ -150,9 +152,32 @@ export function ChurchOnboarding({
                 }}
                 autoComplete="street-address"
                 placeholder="Search for your church or address"
+                ref={(input) => {
+                  if (!input || !focusManualAddressRef.current) return;
+                  focusManualAddressRef.current = false;
+                  input.focus();
+                }}
               />
             ) : (
-              <div ref={placeSearchRef} />
+              <>
+                <div ref={placeSearchRef} />
+                <button
+                  onClick={() => {
+                    focusManualAddressRef.current = true;
+                    setAddress('');
+                    setError('');
+                    setPlaceSearchFailed(true);
+                  }}
+                  style={{
+                    border: '1px solid rgb(247 242 232 / 64%)',
+                    background: 'transparent',
+                    color: 'inherit',
+                  }}
+                  type="button"
+                >
+                  Enter address manually
+                </button>
+              </>
             )}
             <input name="address" value={address} type="hidden" readOnly />
           </div>
@@ -171,7 +196,11 @@ export function ChurchOnboarding({
               value={timeZone}
             />
           </label>
-          {error && <p className="field-error">{error}</p>}
+          {error && (
+            <p className="field-error" role="alert">
+              {error}
+            </p>
+          )}
           <button type="submit" disabled={busy}>
             {busy ? 'Finding your church…' : 'Continue to Region Setup'}
           </button>

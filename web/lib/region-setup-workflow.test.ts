@@ -813,3 +813,354 @@ test('manual geocoding owns its candidate state and apartments make no calls whi
   assert.equal(apartmentCalls, 0);
   stop();
 });
+
+type Observation = () => Promise<Response> | Response;
+
+async function observedWorkflow(
+  observations: Observation[],
+  overrides: {
+    initialSetup?: boolean;
+    saveTerritory?: RegionSetupTransport['saveTerritory'];
+    resolveAddress?: RegionSetupTransport['resolveAddress'];
+    reload?: () => void;
+  } = {},
+) {
+  const scheduler = manualScheduler();
+  const acceptedEvents: unknown[] = [];
+  const workflow = createRegionSetupWorkflow({
+    initialSetup: overrides.initialSetup ?? false,
+    transport: {
+      loadTerritory: async () => json(workspace),
+      saveTerritory: overrides.saveTerritory ?? (async () => assert.fail('save is not expected')),
+      observeImport: async () =>
+        (observations.shift() ?? (() => assert.fail('observation is not expected')))(),
+      resolveAddress: overrides.resolveAddress ?? (async () => json({})),
+      saveApartmentConfiguration: async () => json(workspace),
+      saveApartmentMembership: async () => json(workspace),
+    },
+    scheduler,
+    reload: overrides.reload ?? (() => assert.fail('reload is not expected')),
+    onAccepted: async (event) => {
+      acceptedEvents.push(event);
+    },
+    onLeaveReady: () => undefined,
+  });
+  const stop = workflow.start();
+  await settle();
+  return {
+    workflow,
+    scheduler,
+    acceptedEvents,
+    stop,
+    ready() {
+      const view = workflow.getSnapshot();
+      assert.equal(view.kind, 'ready');
+      return view;
+    },
+    async poll() {
+      scheduler.runNext();
+      await settle();
+    },
+  };
+}
+
+const noJob: Observation = () => json({ job: null, workspace: null });
+const jobWith =
+  (...input: Parameters<typeof importJob>): Observation =>
+  () =>
+    json({ job: importJob(...input), workspace: null });
+const offline: Observation = () => {
+  throw new Error('offline');
+};
+
+test('a historical import failure never replaces the saved region on reload', async (t) => {
+  for (const status of ['failed', 'interrupted'] as const) {
+    await t.test(status, async () => {
+      const { ready, scheduler, stop } = await observedWorkflow([jobWith(status, 'matching')]);
+      const view = ready();
+      assert.equal(view.draft.radiusMiles, 2);
+      assert.equal(view.dirty, false);
+      assert.deepEqual(view.operation, { kind: 'idle' });
+      assert.equal(scheduler.pending, 0);
+      stop();
+    });
+  }
+});
+
+test('a historical failure discovered late leaves newer edits and saves alone', async () => {
+  const { workflow, ready, poll, stop } = await observedWorkflow(
+    [offline, offline, jobWith('failed', 'matching')],
+    { saveTerritory: async () => json(savedWorkspace(1)) },
+  );
+  workflow.edit({ kind: 'radius', radiusMiles: 1 });
+  await workflow.save('stay');
+  assert.equal(ready().accepted.radiusMiles, 1);
+  await poll();
+  workflow.edit({ kind: 'shape', boundaryShape: 'square' });
+  await poll();
+  const view = ready();
+  assert.equal(view.draft.radiusMiles, 1);
+  assert.equal(view.draft.boundaryShape, 'square');
+  assert.deepEqual(view.operation, { kind: 'idle' });
+  stop();
+});
+
+test('first setup restores a failed attempt for retry without losing newer edits', async () => {
+  const attempts: TerritoryDraftInput[] = [];
+  const { workflow, ready, poll, stop } = await observedWorkflow(
+    [offline, jobWith('interrupted', 'matching')],
+    {
+      initialSetup: true,
+      saveTerritory: async (draft) => {
+        attempts.push(draft);
+        return json({ job: importJob('running', 'downloading_streets', draft, 'job-two') }, 202);
+      },
+    },
+  );
+  workflow.edit({ kind: 'shape', boundaryShape: 'square' });
+  await poll();
+  const failed = ready();
+  assert.equal(failed.operation.kind, 'failed');
+  assert.equal(failed.draft.radiusMiles, 4);
+  assert.equal(failed.draft.boundaryShape, 'square');
+  assert.equal(failed.warnBeforeUnload, true);
+  await workflow.recover();
+  assert.equal(attempts[0]?.radiusMiles, 4);
+  assert.equal(attempts[0]?.boundaryShape, 'square');
+  assert.equal(ready().operation.kind, 'importing');
+  stop();
+});
+
+test('reconnecting keeps newer edits through import progress, failure, and success', async (t) => {
+  for (const outcome of ['failed', 'succeeded'] as const) {
+    await t.test(outcome, async () => {
+      const finished: Observation = () =>
+        json({
+          job: importJob(outcome, 'saving'),
+          workspace: outcome === 'succeeded' ? savedWorkspace(4) : null,
+        });
+      const { workflow, ready, poll, stop } = await observedWorkflow([
+        offline,
+        jobWith('running', 'matching'),
+        finished,
+      ]);
+      workflow.edit({ kind: 'segments', ids: ['segment-one'], disposition: 'exclude' });
+      await poll();
+      assert.equal(ready().operation.kind, 'importing');
+      assert.equal(ready().draft.radiusMiles, 4);
+      assert.equal(ready().warnBeforeUnload, true);
+      await poll();
+      const view = ready();
+      assert.equal(view.accepted.radiusMiles, outcome === 'succeeded' ? 4 : 2);
+      assert.equal(view.draft.radiusMiles, 4);
+      assert.deepEqual(view.draft.excludedSegmentIds, ['segment-one']);
+      assert.equal(view.dirty, true);
+      assert.equal(view.operation.kind, outcome === 'succeeded' ? 'completed' : 'failed');
+      stop();
+    });
+  }
+});
+
+test('an import that finished before the first observation completes setup', async () => {
+  const { ready, acceptedEvents, stop } = await observedWorkflow(
+    [() => json({ job: importJob('succeeded', 'saving'), workspace: savedWorkspace(4) })],
+    { initialSetup: true },
+  );
+  const view = ready();
+  assert.equal(view.setupRequired, false);
+  assert.equal(view.accepted.radiusMiles, 4);
+  assert.equal(view.dirty, false);
+  assert.deepEqual(acceptedEvents, [{ refreshMapData: true, completedInitialSetup: true }]);
+  stop();
+});
+
+test('an established church adopts only an import newer than its loaded region', async () => {
+  const historical = await observedWorkflow([
+    () => json({ job: importJob('succeeded', 'saving'), workspace }),
+  ]);
+  assert.deepEqual(historical.ready().operation, { kind: 'idle' });
+  assert.deepEqual(historical.acceptedEvents, []);
+  historical.stop();
+
+  const raced = await observedWorkflow([
+    () => json({ job: importJob('succeeded', 'saving'), workspace: savedWorkspace(4) }),
+  ]);
+  assert.equal(raced.ready().accepted.radiusMiles, 4);
+  raced.stop();
+});
+
+test('an expired session stops polling and offers reload recovery', async () => {
+  let reloads = 0;
+  const { workflow, scheduler, ready, poll, stop } = await observedWorkflow(
+    [jobWith('running', 'matching'), () => json({ error: 'Sign in required' }, 401)],
+    {
+      reload: () => {
+        reloads += 1;
+      },
+    },
+  );
+  await poll();
+  assert.deepEqual(ready().operation, {
+    kind: 'disconnected',
+    reason: 'session',
+    stage: 'matching',
+    placement: 'global',
+  });
+  assert.equal(scheduler.pending, 0);
+  assert.equal(ready().mutationLocked, true);
+  assert.equal(ready().warnBeforeUnload, false);
+  await workflow.recover();
+  assert.equal(reloads, 1);
+  stop();
+});
+
+test('repeated observation failures show a disconnected state that recovers', async (t) => {
+  const failures: Record<string, Observation> = {
+    forbidden: () => json({ error: 'No access' }, 403),
+    server: () => json({ error: 'Unavailable' }, 503),
+    network: offline,
+  };
+  for (const [name, failure] of Object.entries(failures)) {
+    await t.test(name, async () => {
+      const { workflow, scheduler, ready, poll, stop } = await observedWorkflow([
+        jobWith('running', 'matching'),
+        failure,
+        failure,
+        failure,
+        failure,
+        jobWith('running', 'downloading_streets'),
+      ]);
+      await poll();
+      await poll();
+      assert.equal(ready().operation.kind, 'importing');
+      await poll();
+      assert.deepEqual(ready().operation, {
+        kind: 'disconnected',
+        reason: 'connection',
+        stage: 'matching',
+        placement: 'global',
+      });
+      assert.equal(scheduler.pending, 1);
+      assert.equal(scheduler.delays.at(-1), 10_000);
+      await poll();
+      assert.equal(ready().operation.kind, 'disconnected');
+      await workflow.recover();
+      assert.deepEqual(ready().operation, {
+        kind: 'importing',
+        stage: 'matching',
+        placement: 'global',
+      });
+      assert.equal(scheduler.pending, 1);
+      stop();
+    });
+  }
+});
+
+test('failing to check for an import leaves editing available and clears when healthy', async () => {
+  const { workflow, ready, poll, scheduler, stop } = await observedWorkflow([
+    offline,
+    offline,
+    offline,
+    noJob,
+  ]);
+  await poll();
+  await poll();
+  assert.equal(ready().operation.kind, 'disconnected');
+  assert.equal(ready().mutationLocked, false);
+  workflow.edit({ kind: 'radius', radiusMiles: 1 });
+  assert.equal(ready().draft.radiusMiles, 1);
+  await poll();
+  assert.deepEqual(ready().operation, { kind: 'idle' });
+  assert.equal(ready().draft.radiusMiles, 1);
+  assert.equal(scheduler.pending, 0);
+  stop();
+});
+
+test('an observation started before a save cannot disturb the new import', async () => {
+  let finishOld: (response: Response) => void = () => assert.fail('observation missing');
+  const { workflow, ready, stop } = await observedWorkflow(
+    [
+      () =>
+        new Promise<Response>((resolve) => {
+          finishOld = resolve;
+        }),
+    ],
+    {
+      saveTerritory: async (draft) =>
+        json({ job: importJob('queued', 'queued', draft, 'job-two') }, 202),
+    },
+  );
+  workflow.edit({ kind: 'radius', radiusMiles: 4 });
+  await workflow.save('stay');
+  finishOld(json({ job: importJob('failed', 'matching', draftWithRadius(5)), workspace: null }));
+  await settle();
+  assert.equal(ready().operation.kind, 'importing');
+  assert.equal(ready().draft.radiusMiles, 4);
+  stop();
+});
+
+test('a persisted import needs no unload warning while unsaved edits still do', async () => {
+  const { workflow, ready, poll, stop } = await observedWorkflow(
+    [noJob, jobWith('failed', 'matching')],
+    {
+      saveTerritory: async (draft) => json({ job: importJob('queued', 'queued', draft) }, 202),
+    },
+  );
+  assert.equal(ready().warnBeforeUnload, false);
+  workflow.edit({ kind: 'radius', radiusMiles: 4 });
+  assert.equal(ready().warnBeforeUnload, true);
+  await workflow.save('stay');
+  assert.equal(ready().dirty, true);
+  assert.equal(ready().warnBeforeUnload, false);
+  await poll();
+  assert.equal(ready().operation.kind, 'failed');
+  assert.equal(ready().warnBeforeUnload, true);
+  stop();
+});
+
+test('import failures drop the prior-region sentence recorded by older jobs', async (t) => {
+  const suffix = 'Your previous saved territory is still active.';
+  for (const [error, message] of [
+    [`Street data preparation failed. ${suffix}`, 'Street data preparation failed.'],
+    [`Preparation stopped. ${suffix} ${suffix}`, 'Preparation stopped.'],
+    ['Preparation stopped.', 'Preparation stopped.'],
+    [suffix, 'Street data preparation failed.'],
+  ]) {
+    await t.test(String(error), async () => {
+      const { ready, poll, stop } = await observedWorkflow([
+        jobWith('running', 'matching'),
+        () => json({ job: { ...importJob('failed', 'matching'), error }, workspace: null }),
+      ]);
+      await poll();
+      const { operation } = ready();
+      assert.equal(operation.kind, 'failed');
+      assert.equal(operation.message, message);
+      stop();
+    });
+  }
+});
+
+test('address lookup failures stay visible until the address changes', async () => {
+  const responses: Observation[] = [
+    () => json({ error: 'Could not resolve that church address' }, 422),
+    offline,
+  ];
+  const { workflow, ready, stop } = await observedWorkflow([noJob], {
+    resolveAddress: async () => (responses.shift() ?? offline)(),
+  });
+  await workflow.resolveAddress('Unknown');
+  assert.deepEqual(ready().addressLookup, {
+    kind: 'failed',
+    candidate: null,
+    message: 'Could not resolve that church address',
+  });
+  await workflow.resolveAddress('Unknown');
+  assert.deepEqual(ready().addressLookup, {
+    kind: 'failed',
+    candidate: null,
+    message: 'Address lookup is unavailable. Check your connection and try again.',
+  });
+  workflow.edit({ kind: 'address-candidate', candidate: null });
+  assert.equal(ready().addressLookup.kind, 'idle');
+  stop();
+});

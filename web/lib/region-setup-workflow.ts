@@ -24,6 +24,11 @@ import type {
 
 const ACTIVE_POLL_MS = 1_500;
 const TRANSIENT_POLL_MS = 3_000;
+const DISCONNECTED_POLL_MS = 10_000;
+const DISCONNECTED_AFTER_FAILURES = 3;
+const OBSERVATION_TIMEOUT_MS = 15_000;
+// Jobs recorded before the server dropped this sentence still carry it; the editor adds its own.
+const PRIOR_REGION_SUFFIX = /\s*Your previous saved (?:territory|region) is still active\./g;
 
 type ImportTarget = 'contained' | 'import';
 
@@ -58,6 +63,13 @@ export type RegionSetupOperation =
       recovery: 'retry' | 'reload';
       placement: 'surface' | 'global';
     }
+  | {
+      kind: 'disconnected';
+      reason: 'session' | 'connection';
+      // The last confirmed stage, or null when no running import is known.
+      stage: TerritoryImportStage | null;
+      placement: 'surface' | 'global';
+    }
   | { kind: 'completed'; target: 'import'; placement: 'surface' | 'global' };
 
 export type RegionSetupAddressLookup =
@@ -81,6 +93,7 @@ export type RegionSetupReadyView = {
   canSave: boolean;
   mutationLocked: boolean;
   leaveProtection: 'free' | 'confirm' | 'preserve-mounted';
+  warnBeforeUnload: boolean;
   setupRequired: boolean;
   operation: RegionSetupOperation;
   addressLookup: RegionSetupAddressLookup;
@@ -168,7 +181,8 @@ function browserTransport(): RegionSetupTransport {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(draft),
       }),
-    observeImport: () => request('/api/territory/import'),
+    observeImport: () =>
+      request('/api/territory/import', { signal: AbortSignal.timeout(OBSERVATION_TIMEOUT_MS) }),
     resolveAddress: (address) =>
       request('/api/geocode', {
         method: 'POST',
@@ -404,12 +418,53 @@ function failureMessage(target: ImportTarget): string {
     : 'Streetlight could not confirm whether the region changes were saved. Reload to verify before trying again.';
 }
 
+const RECONNECT_FAILURE =
+  'Streetlight could not reconnect to street data preparation. Reload to verify before trying again.';
+
 function placement(setupRequired: boolean, target: ImportTarget): 'surface' | 'global' {
   return target === 'import' && !setupRequired ? 'global' : 'surface';
 }
 
 function cloneDraft(draft: TerritoryDraftInput): TerritoryDraftInput {
   return structuredClone(draft);
+}
+
+function importFailureMessage(job: TerritoryImportJob): string {
+  return (
+    job.error?.replace(PRIOR_REGION_SUFFIX, '').trim() ||
+    (job.status === 'interrupted'
+      ? 'Street data preparation was interrupted.'
+      : 'Street data preparation failed.')
+  );
+}
+
+/** Reapplies the edits made since `base` on top of `next`; without edits the result is `next`. */
+function rebaseDraft(
+  base: TerritoryDraftInput,
+  edited: TerritoryDraftInput,
+  next: TerritoryDraftInput,
+): TerritoryDraftInput {
+  function rebaseIds(key: 'activatedSegmentIds' | 'excludedSegmentIds'): string[] {
+    const added = edited[key].filter((id) => !base[key].includes(id));
+    const removed = base[key].filter((id) => !edited[key].includes(id));
+    if (added.length === 0 && removed.length === 0) return [...next[key]];
+    return [...new Set([...next[key].filter((id) => !removed.includes(id)), ...added])].sort();
+  }
+  const moved =
+    edited.originAddress !== base.originAddress ||
+    edited.center[0] !== base.center[0] ||
+    edited.center[1] !== base.center[1];
+  const location = moved ? edited : next;
+  return {
+    ...cloneDraft(next),
+    originAddress: location.originAddress,
+    center: [...location.center],
+    radiusMiles: edited.radiusMiles !== base.radiusMiles ? edited.radiusMiles : next.radiusMiles,
+    boundaryShape:
+      edited.boundaryShape !== base.boundaryShape ? edited.boundaryShape : next.boundaryShape,
+    activatedSegmentIds: rebaseIds('activatedSegmentIds'),
+    excludedSegmentIds: rebaseIds('excludedSegmentIds'),
+  };
 }
 
 export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetupWorkflow {
@@ -433,6 +488,12 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
   let generation = 0;
   let timer: unknown = null;
   let trackedJobId: string | null = null;
+  // The draft a reload would restore from the server-side import job.
+  let persistedJobDraft: TerritoryDraftInput | null = null;
+  // True until one healthy observation has shown whether an import was already in progress.
+  let discoveryPending = true;
+  let observation = 0;
+  let observationFailures = 0;
   let retryDraft: TerritoryDraftInput | null = null;
   let retryAfter: 'stay' | 'leave' = 'stay';
   let leaveAfterImportSuccess = false;
@@ -462,6 +523,7 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
     const mutationLocked =
       state.operation.kind === 'saving' ||
       state.operation.kind === 'importing' ||
+      (state.operation.kind === 'disconnected' && state.operation.stage !== null) ||
       state.apartment.savingId !== null ||
       Boolean(verificationRequired);
 
@@ -475,6 +537,9 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
       canSave: dirty || importRequired,
       mutationLocked,
       leaveProtection: mutationLocked ? 'preserve-mounted' : dirty ? 'confirm' : 'free',
+      warnBeforeUnload:
+        dirty &&
+        (persistedJobDraft === null || hasUnsavedTerritoryChanges(persistedJobDraft, state.draft)),
       setupRequired: state.setupRequired,
       operation: state.operation,
       addressLookup: state.addressLookup,
@@ -528,8 +593,21 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
   ): Promise<void> {
     if (!started || activeGeneration !== generation) return;
     const completedInitialSetup = state.setupRequired;
+    const acceptedDraft = territoryDraftFromWorkspace(workspace);
+    if (imported && state.accepted && state.draft) {
+      const draft = rebaseDraft(
+        persistedJobDraft ?? territoryDraftFromWorkspace(state.accepted),
+        state.draft,
+        acceptedDraft,
+      );
+      const segmentIds = new Set(workspace.segments.map(({ id }) => id));
+      draft.activatedSegmentIds = draft.activatedSegmentIds.filter((id) => segmentIds.has(id));
+      draft.excludedSegmentIds = draft.excludedSegmentIds.filter((id) => segmentIds.has(id));
+      state.draft = draft;
+    } else {
+      state.draft = acceptedDraft;
+    }
     state.accepted = workspace;
-    state.draft = territoryDraftFromWorkspace(workspace);
     state.setupRequired = false;
     state.operation = imported
       ? {
@@ -543,7 +621,9 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
     state.apartment.savingId = null;
     retryDraft = null;
     trackedJobId = null;
+    persistedJobDraft = null;
     publish();
+    if (discoveryPending) scheduleObservation(TRANSIENT_POLL_MS, activeGeneration);
     await notifyAccepted(imported, completedInitialSetup, activeGeneration);
     if (imported && leaveAfterImportSuccess && started && activeGeneration === generation) {
       leaveAfterImportSuccess = false;
@@ -563,41 +643,89 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
     publish();
   }
 
+  function disconnect(reason: 'session' | 'connection'): void {
+    // An earlier save failure stays visible; its retry does not depend on this observation.
+    if (!trackedJobId && state.operation.kind === 'failed') return;
+    const stage =
+      state.operation.kind === 'importing' || state.operation.kind === 'disconnected'
+        ? state.operation.stage
+        : null;
+    state.operation = {
+      kind: 'disconnected',
+      reason,
+      stage,
+      placement: placement(state.setupRequired, 'import'),
+    };
+    publish();
+  }
+
   async function observeImport(activeGeneration: number): Promise<void> {
+    const activeObservation = ++observation;
+    const superseded = () =>
+      !started || activeGeneration !== generation || activeObservation !== observation;
     try {
       const response = await transport.observeImport();
       const body = await responseBody(response);
-      if (!started || activeGeneration !== generation) return;
+      if (superseded()) return;
+      if (response.status === 401) {
+        observationFailures = 0;
+        disconnect('session');
+        return;
+      }
       if (!response.ok || !isRecord(body)) throw new Error('Could not load region import');
 
       const rawJob = Object.hasOwn(body, 'job') ? body.job : undefined;
       const job = rawJob === null ? null : parseImportJob(rawJob);
       if (rawJob !== null && !job) throw new Error('Invalid region import');
-      if (!job) {
-        if (trackedJobId) {
-          setFailure(
-            'import',
-            'Streetlight could not reconnect to street data preparation. Reload to verify before trying again.',
-            'reload',
-          );
-        }
+      observationFailures = 0;
+      discoveryPending = false;
+      if (trackedJobId && job?.id !== trackedJobId) {
+        setFailure('import', RECONNECT_FAILURE, 'reload');
         return;
       }
-      if (trackedJobId && job.id !== trackedJobId) {
-        setFailure(
-          'import',
-          'Streetlight could not reconnect to street data preparation. Reload to verify before trying again.',
-          'reload',
-        );
-        return;
+      if (!trackedJobId && state.operation.kind === 'disconnected') {
+        state.operation = { kind: 'idle' };
+        publish();
       }
-      if (!trackedJobId && job.status === 'succeeded') return;
+      if (!job || !state.accepted || !state.draft) return;
 
-      trackedJobId = job.id;
-      state.draft = cloneDraft(job.draft);
-      if (job.status === 'queued' || job.status === 'running') {
+      if (job.status === 'succeeded') {
+        const workspace = Object.hasOwn(body, 'workspace') ? body.workspace : null;
+        const valid = isTerritoryWorkspacePayload(workspace);
+        // An untracked success is history unless it finished after this page loaded its region.
+        if (
+          !trackedJobId &&
+          !state.setupRequired &&
+          (!valid || workspace.import.completedAt === state.accepted.import.completedAt)
+        ) {
+          return;
+        }
+        if (!valid) {
+          setFailure('import', RECONNECT_FAILURE, 'reload');
+          return;
+        }
+        await acceptWorkspace(workspace, true, activeGeneration);
+        return;
+      }
+
+      const running = job.status === 'queued' || job.status === 'running';
+      if (!trackedJobId) {
+        // A church with a saved region may have saved again since this attempt ended, so an old
+        // failure must not bring its settings back. During first setup nothing newer can exist.
+        if (!running && (!state.setupRequired || state.operation.kind === 'failed')) return;
+        state.draft = rebaseDraft(
+          territoryDraftFromWorkspace(state.accepted),
+          state.draft,
+          job.draft,
+        );
+        trackedJobId = job.id;
+        persistedJobDraft = cloneDraft(job.draft);
+      }
+      if (running) {
         const currentStage =
-          state.operation.kind === 'importing' ? state.operation.stage : ('queued' as const);
+          (state.operation.kind === 'importing' || state.operation.kind === 'disconnected'
+            ? state.operation.stage
+            : null) ?? 'queued';
         const stage =
           importStageOrder[job.stage] >= importStageOrder[currentStage] ? job.stage : currentStage;
         state.operation = {
@@ -605,44 +733,35 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
           stage,
           placement: placement(state.setupRequired, 'import'),
         };
-        retryDraft = cloneDraft(job.draft);
         state.notice = 'Street data preparation started.';
         publish();
         scheduleObservation(ACTIVE_POLL_MS, activeGeneration);
         return;
       }
-      if (job.status === 'succeeded') {
-        const workspace = Object.hasOwn(body, 'workspace') ? body.workspace : null;
-        if (!isTerritoryWorkspacePayload(workspace)) {
-          setFailure(
-            'import',
-            'Streetlight could not reconnect to street data preparation. Reload to verify before trying again.',
-            'reload',
-          );
-          return;
-        }
-        await acceptWorkspace(workspace, true, activeGeneration);
-        return;
-      }
 
-      retryDraft = cloneDraft(job.draft);
-      setFailure(
-        'import',
-        job.error ??
-          (job.status === 'interrupted'
-            ? 'Street data preparation was interrupted. Your previous saved region is still active.'
-            : 'Street data preparation failed. Your previous saved region is still active.'),
-        'retry',
-      );
+      retryDraft = cloneDraft(state.draft);
+      // A reload restores a failed attempt only during first setup.
+      if (!state.setupRequired) persistedJobDraft = null;
+      setFailure('import', importFailureMessage(job), 'retry');
     } catch {
-      if (!started || activeGeneration !== generation) return;
-      scheduleObservation(TRANSIENT_POLL_MS, activeGeneration);
+      if (superseded()) return;
+      observationFailures += 1;
+      const disconnected = observationFailures >= DISCONNECTED_AFTER_FAILURES;
+      if (disconnected) disconnect('connection');
+      scheduleObservation(
+        disconnected ? DISCONNECTED_POLL_MS : TRANSIENT_POLL_MS,
+        activeGeneration,
+      );
     }
   }
 
   async function initialize(activeGeneration: number): Promise<void> {
     state.load = 'loading';
     state.loadError = '';
+    trackedJobId = null;
+    persistedJobDraft = null;
+    discoveryPending = true;
+    observationFailures = 0;
     publish();
     try {
       const response = await transport.loadTerritory();
@@ -676,6 +795,12 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
   ): Promise<void> {
     if (!started || state.load !== 'ready' || !state.accepted) return;
     const activeGeneration = generation;
+    // Any observation already under way predates this save.
+    clearTimer();
+    observation += 1;
+    observationFailures = 0;
+    trackedJobId = null;
+    persistedJobDraft = null;
     const target: ImportTarget = needsTerritoryImport(state.accepted.import, attemptedDraft)
       ? 'import'
       : 'contained';
@@ -692,8 +817,9 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
       if (response.status === 202) {
         const job = isRecord(body) ? parseImportJob(body.job) : null;
         if (!job) throw new Error('Invalid region import response');
+        discoveryPending = false;
         trackedJobId = job.id;
-        retryDraft = cloneDraft(job.draft);
+        persistedJobDraft = cloneDraft(job.draft);
         state.draft = cloneDraft(job.draft);
         state.operation = {
           kind: 'importing',
@@ -716,6 +842,7 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
           body.error.length > 0
         ) {
           setFailure(target, body.error, 'retry');
+          if (discoveryPending) scheduleObservation(TRANSIENT_POLL_MS, activeGeneration);
         } else {
           setFailure(target, failureMessage(target), 'reload');
         }
@@ -809,7 +936,7 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
       if (!started || activeGeneration !== generation || activeRequest !== addressRequest) {
         return { ok: false, message: 'Address lookup was cancelled.' };
       }
-      const message = 'Could not resolve that address';
+      const message = 'Address lookup is unavailable. Check your connection and try again.';
       state.addressLookup = { kind: 'failed', candidate: null, message };
       publish();
       return { ok: false, message };
@@ -834,7 +961,7 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
     const current = snapshot;
     if (current.kind !== 'ready' || current.mutationLocked) return;
     state.draft = territoryDraftFromWorkspace(current.accepted);
-    state.operation = { kind: 'idle' };
+    if (state.operation.kind !== 'disconnected') state.operation = { kind: 'idle' };
     state.addressLookup = { kind: 'idle', candidate: null };
     addressRequest += 1;
     state.notice = 'Unsaved changes discarded.';
@@ -849,6 +976,15 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
       return;
     }
     if (snapshot.kind !== 'ready') return;
+    if (snapshot.operation.kind === 'disconnected') {
+      if (snapshot.operation.reason === 'session') {
+        reload();
+        return;
+      }
+      clearTimer();
+      await observeImport(generation);
+      return;
+    }
     if (snapshot.operation.kind === 'failed') {
       if (snapshot.operation.recovery === 'reload') {
         reload();
