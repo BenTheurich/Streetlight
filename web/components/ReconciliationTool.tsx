@@ -86,8 +86,8 @@ export function ReconciliationTool({
   const editingPacketId = ready?.draft.editingPacketId ?? null;
   const reconciliationView = ready?.draft.view ?? 'active';
   const reviewing = ready?.draft.reviewing ?? false;
-  const operation = ready?.operation ?? null;
-  const feedback = ready?.feedback ?? null;
+  const { operation, feedback } =
+    snapshot.kind === 'idle' ? { operation: null, feedback: null } : snapshot;
   const loading = snapshot.kind === 'idle' || snapshot.kind === 'loading';
   const busy = operation !== null;
   const mutationControlsDisabled = ready?.mutationControlsDisabled ?? false;
@@ -138,6 +138,17 @@ export function ReconciliationTool({
     complete: [],
     cancel: [],
   };
+  // Undo moves a packet out of history, so its result needs a place outside the packet's card.
+  const correctedPacketId =
+    operation?.kind === 'correction'
+      ? operation.attempt.packetId
+      : feedback?.operation === 'correction' && feedback.tone === 'success'
+        ? feedback.attempt.packetId
+        : null;
+  const listedPackets = reconciliationView === 'active' ? activePackets : historyPackets;
+  const unlistedCorrectionId = listedPackets.some(({ id }) => id === correctedPacketId)
+    ? null
+    : correctedPacketId;
   const reviewReady = projection?.submission != null;
   const packetById = new Map(batch?.packets.map((packet) => [packet.id, packet]) ?? []);
 
@@ -153,9 +164,9 @@ export function ReconciliationTool({
     await workflow.act({ kind: 'correct', attempt });
   }
 
-  function correctionStatus(packet: ReconciliationPacket) {
+  function correctionStatus(packetId: ReconciliationPacket['id']) {
     const control = correctionControlForPacket(
-      packet.id,
+      packetId,
       operation?.kind === 'correction' ? operation.attempt : null,
       feedback?.operation === 'correction' ? feedback : null,
     );
@@ -182,7 +193,7 @@ export function ReconciliationTool({
                 void workflow.act({
                   kind: 'recover',
                   operation: 'correction',
-                  packetId: packet.id,
+                  packetId,
                 })
               }
               type="button"
@@ -197,7 +208,7 @@ export function ReconciliationTool({
                   void workflow.act({
                     kind: 'recover',
                     operation: 'correction',
-                    packetId: packet.id,
+                    packetId,
                   })
                 }
                 type="button"
@@ -453,7 +464,7 @@ export function ReconciliationTool({
                                   ? 'Cancels this packet and returns its streets for future generation.'
                                   : 'Choose one outcome'}
                           </span>
-                          {correctionStatus(packet)}
+                          {correctionStatus(packet.id)}
                         </article>
                       );
                     })}
@@ -578,7 +589,7 @@ export function ReconciliationTool({
                               </div>
                             </form>
                           )}
-                          {correctionStatus(packet)}
+                          {correctionStatus(packet.id)}
                         </article>
                       );
                     })}
@@ -640,6 +651,7 @@ export function ReconciliationTool({
               permanently cancelled.
             </p>
           )}
+          {unlistedCorrectionId && correctionStatus(unlistedCorrectionId)}
           {operation?.kind === 'confirm' ? (
             <OperationStatus
               detail="Your packet choices are locked while Streetlight records the whole batch."

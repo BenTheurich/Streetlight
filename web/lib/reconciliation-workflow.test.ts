@@ -89,6 +89,8 @@ test('a malformed successful load is unavailable instead of becoming accepted st
     kind: 'unavailable',
     message: 'Could not load packet reconciliation',
     signInRequired: false,
+    operation: null,
+    feedback: null,
   });
 });
 
@@ -385,6 +387,60 @@ test('confirming the last sheets loads the next active batch and keeps the accep
   assert.equal(notices, 1);
   assert.equal(loads, 2);
 });
+
+for (const operation of ['confirm', 'undo'] as const) {
+  test(`${operation} stays confirmed when loading the next batch fails and is retried`, async () => {
+    const initial = workspace(
+      operation === 'confirm' ? [packet('packet-a')] : [packet('packet-a', 'completed')],
+    );
+    const saved = workspace([packet('packet-a', operation === 'confirm' ? 'completed' : 'active')]);
+    const nextBatch: ReconciliationBatch = {
+      ...(initial.batch as ReconciliationBatch),
+      id: 'batch-next',
+      packets: [packet('next', operation === 'confirm' ? 'active' : 'completed')],
+    };
+    const { packets: _packets, ...summary } = nextBatch;
+    const batches = [...saved.batches, summary];
+    let nextLoads = 0;
+    let mutations = 0;
+    const save = async () => {
+      mutations += 1;
+      return Response.json({ ...saved, batches });
+    };
+    const workflow = workflowWith({
+      load: async (selection) => {
+        if (selection?.batchId !== nextBatch.id) return Response.json(initial);
+        nextLoads += 1;
+        if (nextLoads === 1) throw new TypeError('offline');
+        return Response.json({ ...saved, batches, batch: nextBatch });
+      },
+      reconcile: save,
+      correct: save,
+    });
+    await workflow.act({ kind: 'load' });
+    if (operation === 'confirm') {
+      await workflow.act({ kind: 'all-outcomes', outcome: 'taken' });
+      await workflow.act({ kind: 'confirm' });
+    } else {
+      await workflow.act({ kind: 'view', view: 'history' });
+      await workflow.act({ kind: 'correct', attempt: { packetId: 'packet-a', coveredOn: null } });
+    }
+
+    const failed = workflow.getSnapshot();
+    assert.equal(failed.kind, 'unavailable');
+    if (failed.kind !== 'unavailable') return;
+    assert.equal(failed.feedback?.tone, 'success');
+    assert.equal(failed.operation, null);
+
+    await workflow.act({ kind: 'recover', operation: 'load' });
+    assert.equal(ready(workflow).projection.batch?.id, nextBatch.id);
+    assert.deepEqual(ready(workflow).feedback, failed.feedback);
+    assert.equal(mutations, 1);
+
+    await workflow.act({ kind: 'load' });
+    assert.equal(ready(workflow).feedback, null);
+  });
+}
 
 for (const operation of ['confirm', 'correct'] as const) {
   test(`${operation} keeps mutations locked until the accepted coverage refresh finishes`, async () => {

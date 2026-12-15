@@ -197,3 +197,56 @@ test('an expired session offers sign-in without losing choices', async (t) => {
   await page.getByRole('button', { name: 'Try again' }).click();
   await signIn.waitFor({ state: 'detached' });
 });
+
+test('a saved reconciliation stays confirmed when the next batch cannot be loaded', async (t) => {
+  const initial = workspace([packet('1')]);
+  const saved = workspace([packet('1', 'completed')]);
+  const next = { ...initial.batch, id: 'batch-next', packets: [packet('2')] };
+  const { packets: _packets, ...summary } = next;
+  const batches = [...saved.batches, summary];
+  const page = await mount(t, initial);
+  await page.getByRole('button', { name: 'Taken', exact: true }).click();
+  await page.getByRole('button', { name: 'Review reconciliation' }).click();
+  await page.getByRole('button', { name: 'Confirm reconciliation' }).waitFor();
+  await page.evaluate(
+    (body) => {
+      window.save = { body, status: 200 };
+      window.load = { body: { error: 'Unavailable' }, status: 500 };
+    },
+    { ...saved, batches },
+  );
+  await page.getByRole('button', { name: 'Confirm reconciliation' }).click();
+  await page.getByText('Reconciliation saved').waitFor();
+  await page.getByText('Packet batches could not be loaded').waitFor();
+
+  await page.evaluate(
+    (body) => {
+      window.load = { body, status: 200 };
+    },
+    { ...saved, batches, batch: next },
+  );
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await page.getByText('2 Example Road').waitFor();
+  assert.equal(await page.getByText('Reconciliation saved').count(), 1);
+});
+
+test('undo reports success after its packet leaves history', async (t) => {
+  const page = await mount(t, workspace([packet('1', 'completed'), packet('2', 'completed')]));
+  page.on('dialog', (dialog) => dialog.accept());
+  await page.getByRole('button', { name: 'View history' }).click();
+  await page.getByRole('button', { name: 'Edit date' }).first().click();
+  await page.evaluate(
+    (body) => {
+      window.save = { body, status: 200 };
+    },
+    workspace([packet('1'), packet('2', 'completed')]),
+  );
+  await page.getByRole('button', { name: 'Undo completion' }).click();
+  await page.getByText('Packet completion was undone.').waitFor();
+  assert.equal(await page.getByText('1 Example Road').count(), 0);
+  assert.equal(await page.getByText('2 Example Road').count(), 1);
+
+  await page.getByRole('button', { name: 'Back to reconciliation' }).click();
+  await page.getByText('1 Example Road').waitFor();
+  assert.equal(await page.getByText('Packet completion was undone.').count(), 1);
+});

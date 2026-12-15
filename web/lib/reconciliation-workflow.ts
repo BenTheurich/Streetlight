@@ -45,21 +45,29 @@ export type ReconciliationSync =
   | { kind: 'failed' }
   | { kind: 'updated'; detail: string };
 
+// A saved change stays reportable while the read that follows it is loading or has failed.
+type ReconciliationMutationStatus = {
+  operation: ReconciliationOperation | null;
+  feedback: ReconciliationFeedback | null;
+};
+
 export type ReconciliationWorkflowSnapshot =
   | { kind: 'idle' }
-  | { kind: 'loading' }
-  | { kind: 'unavailable'; message: string; signInRequired: boolean }
-  | {
+  | (ReconciliationMutationStatus & { kind: 'loading' })
+  | (ReconciliationMutationStatus & {
+      kind: 'unavailable';
+      message: string;
+      signInRequired: boolean;
+    })
+  | (ReconciliationMutationStatus & {
       kind: 'ready';
       accepted: ReconciliationWorkspace;
       draft: ReconciliationDraft;
       projection: ReconciliationProjection;
-      operation: ReconciliationOperation | null;
-      feedback: ReconciliationFeedback | null;
       sync: ReconciliationSync | null;
       signInRequired: boolean;
       mutationControlsDisabled: boolean;
-    };
+    });
 
 export type ReconciliationAction =
   | { kind: 'load' }
@@ -185,12 +193,15 @@ export function createReconciliationWorkflow(options: WorkflowOptions): Reconcil
 
   function buildSnapshot(): ReconciliationWorkflowSnapshot {
     if (state.load === 'idle') return { kind: 'idle' };
-    if (state.load === 'loading') return { kind: 'loading' };
+    const { operation, feedback } = state;
+    if (state.load === 'loading') return { kind: 'loading', operation, feedback };
     if (state.load === 'unavailable' || !state.accepted) {
       return {
         kind: 'unavailable',
         message: state.loadError || 'Could not load packet reconciliation',
         signInRequired: state.signInRequired,
+        operation,
+        feedback,
       };
     }
     return {
@@ -203,8 +214,8 @@ export function createReconciliationWorkflow(options: WorkflowOptions): Reconcil
         selectedPacketId: state.draft.selectedPacketId,
         view: state.draft.view,
       }),
-      operation: state.operation,
-      feedback: state.feedback,
+      operation,
+      feedback,
       sync: state.sync,
       signInRequired: state.signInRequired,
       mutationControlsDisabled: reconciliationMutationControlsDisabled(
@@ -282,6 +293,10 @@ export function createReconciliationWorkflow(options: WorkflowOptions): Reconcil
     if (state.load === 'loading' || (state.load === 'ready' && !force)) return;
     revision += 1;
     lastSelection = selection;
+    // Retrying a failed read keeps the confirmation of the change that was saved before it.
+    if (state.load !== 'unavailable') state.feedback = null;
+    confirmationRetry = null;
+    correctionRetry = null;
     state.load = 'loading';
     state.sync = null;
     state.loadError = '';
@@ -310,9 +325,6 @@ export function createReconciliationWorkflow(options: WorkflowOptions): Reconcil
           view: 'history',
         };
     }
-    state.feedback = null;
-    confirmationRetry = null;
-    correctionRetry = null;
     publish();
   }
 
@@ -528,9 +540,9 @@ export function createReconciliationWorkflow(options: WorkflowOptions): Reconcil
 
   async function act(action: ReconciliationAction): Promise<void> {
     if (action.kind === 'load') {
-      if (state.load !== 'ready') return load();
       if (state.operation) return;
       if (state.feedback?.tone === 'success') state.feedback = null;
+      if (state.load !== 'ready') return load();
       await refresh();
       return;
     }

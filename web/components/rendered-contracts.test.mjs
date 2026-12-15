@@ -393,6 +393,33 @@ test('current progress omits zero-home coverage bands from rendered semantics', 
   assert.equal(await page.locator('.coverage-distribution-segment').count(), 1);
 });
 
+test('current work does not attribute active packets from every batch to the newest batch', async (t) => {
+  const page = await render(
+    createElement(CoverageDashboard, {
+      active: true,
+      workspace: {
+        activePackets: 3,
+        latestBatch: {
+          id: 'newest',
+          name: 'Outreach batch - Aug 20, 2026, 9:00 AM',
+          packetCount: 2,
+          estimatedHomes: 24,
+        },
+        segments: [],
+      },
+      selectedSegmentId: null,
+      onSelectSegment() {},
+      onOpenPackets() {},
+      onOpenReconciliation() {},
+      onOpenHistory() {},
+    }),
+  );
+  t.after(() => page.close());
+
+  await page.getByText('Check which printed sheets are still on the table.').waitFor();
+  assert.equal(await page.getByText(/Outreach batch/).count(), 0);
+});
+
 test('empty outreach years cannot be presented or printed', async (t) => {
   const page = await render(
     createElement(OutreachProgress, {
