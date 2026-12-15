@@ -156,8 +156,9 @@ hit the 10-minute ceiling.
 
 Release selection stops itself after 3 minutes. The ceiling also covers DuckDB's extension download,
 which has no limit of its own. A real import repeats this work in a new container and must finish
-everything within 15 minutes. The September pilot import took 653 seconds, so if this check takes more
-than 4 minutes, ask Ben before replacing `web`.
+everything within 15 minutes. The September pilot import took 653 seconds, which leaves about 4 minutes
+of that limit. If this check takes longer than that, investigate the cause and rerun it before replacing
+`web`, because real imports may time out.
 
 ### 5. Take the approved snapshot
 
@@ -201,6 +202,10 @@ Startup applies pending migrations without seeding and keeps the data volume. If
 
 ### 7. Accept and record
 
+Region Setup tabs opened before the first release containing `1630d19` must be reloaded before saving.
+The new server refuses saves from the old page with HTTP 409. Reloading discards unsaved edits in that
+tab. Include this in the handoff to Ben; this guide does not authorize messaging administrators.
+
 Open the public app and verify sign-in and the changed workflow. Run the read-only diagnostics again,
 then record the target SHA, old and new image IDs, source-check duration, snapshot path, and check
 results in the task handoff. Keep `streetlight:previous` and the snapshot until Ben accepts the
@@ -214,28 +219,34 @@ that the previous application works with that schema, using the migration list f
 [database recovery](docs/BACKUP_RECOVERY.md). Replacing live data needs Ben's separate approval and
 loses changes made after the snapshot.
 
-In Bash, save the failed container's state and logs first, because recreating it deletes them:
+In Bash, review the failed container's state and recent logs first, because recreating it deletes them.
+This block only reads from Docker and prints masked output in the session:
 
 ```bash
 [ -n "$BASH_VERSION" ] && cd /home/ben/Projects/Streetlight &&
-streetlight_log="$HOME/streetlight-failed-$(date -u +%Y%m%dT%H%M%SZ).log" &&
-( umask 077
+streetlight_failed=$(docker compose ps -aq web) && [ -n "$streetlight_failed" ] &&
+(
+  set -o pipefail
   {
     docker inspect --format '{{.Image}} status={{.State.Status}} restarts={{.RestartCount}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}}' \
-      "$(docker compose ps -aq web)"
-    docker compose logs --no-color --no-log-prefix --timestamps --tail=1000 web
+      "$streetlight_failed" &&
+    docker logs --timestamps --tail=200 "$streetlight_failed"
   } 2>&1 | sed -E \
     -e 's/[[:alnum:]._%+-]+@[[:alnum:].-]+/[email]/g' \
     -e 's/(sk_|AIza|eyJ)[[:alnum:]_.-]+/[secret]/g' \
     -e 's#(https?://[^[:space:]?"]+)\?[^[:space:]"]*#\1?[query]#g' \
-    -e 's/([^0-9:]|[^0-9]:)-?[0-9]{1,3}\.[0-9]{4,}/\1[number]/g' \
-    > "$streetlight_log" ) &&
-[ -s "$streetlight_log" ] && echo "OK logs $streetlight_log"
+    -e 's/([^0-9:]|[^0-9]:)-?[0-9]{1,3}\.[0-9]{4,}/\1[number]/g'
+) && echo "OK state and logs read"
 ```
 
-The masks cover emails, common key formats, URL queries, and coordinates. Names and street addresses
-can remain, so keep the file private and review it before sharing. If capture fails, note that and
-continue restoring service.
+Do not redirect the output to a file or pipe it to `tee` on the host. The masks cover emails, common key
+formats, URL queries, and coordinates; names and street addresses can remain, so do not copy log lines
+elsewhere. Off the host, record only the image ID, state values, exit code, and a short description of
+the failure without church data.
+
+The `OK` line means that the state, logs, and masking commands all succeeded. It does not mean the
+logs explain the failure. If it is missing, fix the read and rerun the block. Do not recreate the
+container until you have ruled out the database errors below.
 
 If the log says `Database is missing` or `not a usable Streetlight database`, do not roll back.
 Image `696e295` lacks that startup check and could create a blank database. Follow
@@ -266,7 +277,7 @@ failure is understood.
 image requests only Overture `2026-10-21.0`, which is
 [expected to be removed around December 20, 2026](ENVIRONMENTS.md#overture-releases). Its older
 section-matching rules can also move packet reservations and coverage to the wrong street section
-during a refresh. Tell Ben so administrators can be warned.
+during a refresh. Tell Ben, who decides whether and how to warn administrators.
 
 ## Read-only diagnostics
 
