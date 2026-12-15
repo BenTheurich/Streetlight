@@ -2165,26 +2165,34 @@ button.quality-road-review-action:not(:disabled):hover {
   outline-offset: 3px;
 }
 
+/* One shared pair of columns keeps the fields aligned; the unit text wraps before a label does. */
 .heatmap-settings-form {
   display: grid;
+  grid-template-columns: 1fr auto;
   gap: 0.65rem;
   margin-top: 1.1rem;
 }
 
+.heatmap-settings-form > * {
+  grid-column: 1 / -1;
+}
+
 .heatmap-settings-form > label {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: subgrid;
   align-items: center;
   gap: 0.65rem;
   color: var(--muted);
   font-size: 0.75rem;
   font-weight: 800;
+  white-space: nowrap;
 }
 
 .heatmap-settings-form > label > span {
   display: flex;
   align-items: center;
   gap: 0.45rem;
+  white-space: normal;
 }
 
 .heatmap-settings-form input[type="number"] {
@@ -3398,6 +3406,20 @@ button.coverage-road-row:not(:disabled):hover {
   color: var(--muted);
   font-size: 0.75rem;
   text-align: center;
+}
+
+/* The smallest phones cannot fit a readable message between the marks, so it sits above them. */
+@media (max-width: 360px) {
+  .printout-preview-sheet {
+    grid-template-columns: auto auto;
+    align-content: end;
+    justify-content: space-between;
+  }
+
+  .printout-preview-sheet > blockquote,
+  .printout-preview-sheet > .printout-preview-empty {
+    grid-area: 1 / 1 / auto / -1;
+  }
 }
 
 .outreach-progress-sidebar {
