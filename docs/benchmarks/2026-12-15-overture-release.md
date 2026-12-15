@@ -5,11 +5,12 @@ the [compatibility checks](../../ENVIRONMENTS.md#overture-releases), which curre
 `2026-11-18.0`, schema 2.0.0. All five fixed public holdouts remain `usable_with_warnings` on that
 release. The classification thresholds in [PRODUCT.md](../../PRODUCT.md) did not change.
 
-Three separate checks support this note:
+Four separate checks support this note:
 
 | Check | Importer | Network |
 |---|---|---|
 | Five-holdout benchmark | Copy of `696e295`, release overridden to November in memory | Live Overture; archived references |
+| Current-code rerun of the five holdouts | `46d61cf`; importer unchanged since `c0749a9` | None; cached November and archived references |
 | Ames one-mile import | Unmodified production CLI at `c0749a9`, which selected November itself | Live Overture and FEMA |
 | Ames application replay | Captured output of that CLI run, not a new import | None for map data |
 
@@ -39,6 +40,18 @@ Times include the land-use download. Runs were limited to four DuckDB threads an
 first pass ran two areas at once, so do not compare these times with October's. The first Ames
 attempt ran out of memory while downloading buildings; a later run completed. A fresh October control
 reproduced the archived metrics for Ames, the only holdout with a completed control.
+
+## Current importer on the cached November data
+
+The same five holdouts were then run through the current `run_area` function at `46d61cf`, using the
+November features downloaded above and the same archived NAD and FEMA inputs. Every field that
+`run_area` reports matched the earlier November report in all five areas, including benchmark
+metrics, import-quality counts, and building selection. All five remain `usable_with_warnings`.
+
+The cached files record their release but predate the `schemaVersion` label that the current
+benchmark requires. Disposable copies received `2.0.0` after the captured November catalog confirmed
+that version for `2026-11-18.0`; no other value changed. Network access was blocked, so this rerun
+does not test release selection, compatibility checks, or downloads.
 
 ## Live production CLI
 
@@ -79,9 +92,10 @@ expected `transient` error.
 
 ## Evidence gaps
 
-- The benchmark did not run the `c0749a9` importer. Later changes include source selection, FEMA
-  input checks, and omission of blank-street addresses from saved address lists. The cached November
-  holdouts contain no blank streets, but this does not replace a rerun with the current command.
+- The current importer was benchmarked only on cached November data, by calling `run_area` directly.
+  The full benchmark command, with its own release selection and fresh downloads, was not run. The
+  cached addresses contain no blank streets, so the rerun does not exercise the change that omits
+  them from saved address lists.
 - NAD and FEMA benchmark inputs were archived, and the separate FEMA building audit was not rerun.
 - No live import ran from the application through save in one pass. The replay also predates
   `b0ac19a`, which changed how refreshes preserve saved streets.
@@ -103,4 +117,5 @@ identical column names and types in the October and November files for all four 
 
 The catalogs and retention policy can change or expire. November's release notes were not captured
 in the local evidence. Raw reports, helpers, and logs stay uncommitted under
-`tmp/november-public-holdouts/`, `tmp/rolling-source-ames/`, and `tmp/hardened-ames/`.
+`tmp/november-public-holdouts/`, `tmp/current-holdouts/`, `tmp/rolling-source-ames/`, and
+`tmp/hardened-ames/`.
