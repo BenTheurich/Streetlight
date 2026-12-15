@@ -114,3 +114,71 @@ test('import recovery copy stays truthful and states the saved region once', asy
   assert.match(connection, /Streetlight is disconnected/);
   assert.match(connection, />Check again<\/button>/);
 });
+
+test('Region Setup dates an earlier failed import and lists stored data warnings', async (t) => {
+  const warnings = [
+    'Address matching is below the 95% reliability target (91.0% matched).',
+    '2 populated road groups still have no supported street name.',
+  ];
+  const quality = {
+    totalAddresses: 100,
+    assignedAddresses: 91,
+    spatiallyAssignedAddresses: 0,
+    inferredRoads: 0,
+    unmatchedAddresses: 9,
+    unresolvedClusters: 0,
+    totalResidentialBuildings: 0,
+    fallbackBuildings: 0,
+    unmatchedResidentialBuildings: 0,
+    populatedUnnamedRoads: 2,
+    buildingAddressDisagreements: 0,
+    warnings,
+  };
+  const workflow = createRegionSetupWorkflow({
+    initialSetup: false,
+    onAccepted: async () => undefined,
+    onLeaveReady: () => undefined,
+    transport: {
+      loadTerritory: async () =>
+        Response.json({ ...workspace, import: { ...workspace.import, quality } }),
+      observeImport: async () =>
+        Response.json({
+          job: {
+            id: 'old-job',
+            status: 'failed',
+            stage: 'matching',
+            draft: {
+              originAddress: '9 Stale Road',
+              center: [-117.2, 33.6],
+              radiusMiles: 4,
+              boundaryShape: 'square',
+              activatedSegmentIds: [],
+              excludedSegmentIds: [],
+              apartmentStatuses: [],
+            },
+            error: 'Street data could not be downloaded. Try again in a few minutes.',
+            createdAt: '2026-08-25 12:00:00',
+            updatedAt: '2026-08-25 12:01:00',
+          },
+          workspace: null,
+        }),
+      saveTerritory: async () => assert.fail('a historical failure must not retry'),
+    },
+  });
+  t.after(workflow.start());
+  await new Promise((resolve) => setImmediate(resolve));
+  const view = workflow.getSnapshot();
+  const markup = renderEditor(view, workflow);
+  const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(
+    new Date('2026-08-25T12:00:00Z'),
+  );
+  const text = markup.replace(/<!-- -->/g, '');
+  assert.ok(text.includes(`The last street import, started ${date}, did not finish.`));
+  assert.match(text, /Reason recorded then: Street data could not be downloaded\./);
+  assert.match(text, /Review the current settings before saving\./);
+  assert.doesNotMatch(text, /9 Stale Road|Try save again|role="alert"/);
+  for (const warning of warnings) assert.ok(text.includes(warning));
+
+  const without = renderEditor({ ...view, lastImport: null }, workflow);
+  assert.doesNotMatch(without, /last street import/);
+});

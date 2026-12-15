@@ -880,11 +880,48 @@ test('a historical import failure never replaces the saved region on reload', as
       const view = ready();
       assert.equal(view.draft.radiusMiles, 2);
       assert.equal(view.dirty, false);
+      assert.equal(view.warnBeforeUnload, false);
       assert.deepEqual(view.operation, { kind: 'idle' });
+      assert.deepEqual(view.lastImport, {
+        startedAt: '2026-08-25T10:01:00.000Z',
+        reason:
+          status === 'failed'
+            ? 'Street data preparation failed safely.'
+            : 'Street data preparation was interrupted.',
+      });
       assert.equal(scheduler.pending, 0);
       stop();
     });
   }
+});
+
+test('a new import replaces the note about an earlier failure', async () => {
+  const attempts: TerritoryDraftInput[] = [];
+  const { workflow, ready, poll, stop } = await observedWorkflow(
+    [
+      jobWith('failed', 'matching', draftWithRadius(5)),
+      jobWith('failed', 'matching', draftWithRadius(4), 'job-two'),
+    ],
+    {
+      saveTerritory: async (draft) => {
+        attempts.push(draft);
+        return json({ job: importJob('running', 'downloading_streets', draft, 'job-two') }, 202);
+      },
+    },
+  );
+  assert.ok(ready().lastImport);
+  workflow.edit({ kind: 'radius', radiusMiles: 4 });
+  assert.ok(ready().lastImport);
+  await workflow.save('stay');
+  assert.deepEqual(
+    attempts.map(({ radiusMiles }) => radiusMiles),
+    [4],
+  );
+  assert.equal(ready().lastImport, null);
+  await poll();
+  assert.equal(ready().operation.kind, 'failed');
+  assert.equal(ready().lastImport, null);
+  stop();
 });
 
 test('a historical failure discovered late leaves newer edits and saves alone', async () => {
@@ -902,6 +939,7 @@ test('a historical failure discovered late leaves newer edits and saves alone', 
   assert.equal(view.draft.radiusMiles, 1);
   assert.equal(view.draft.boundaryShape, 'square');
   assert.deepEqual(view.operation, { kind: 'idle' });
+  assert.ok(view.lastImport);
   stop();
 });
 
@@ -921,6 +959,7 @@ test('first setup restores a failed attempt for retry without losing newer edits
   await poll();
   const failed = ready();
   assert.equal(failed.operation.kind, 'failed');
+  assert.equal(failed.lastImport, null);
   assert.equal(failed.draft.radiusMiles, 4);
   assert.equal(failed.draft.boundaryShape, 'square');
   assert.equal(failed.warnBeforeUnload, true);

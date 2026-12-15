@@ -604,6 +604,16 @@ export function TerritoryEditor({
           />
         )}
         <div className="sidebar-scroll" inert={leaveControlsDisabled}>
+          {view.lastImport && (
+            <p className="quality-source-note">
+              The last street import, started{' '}
+              {new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(
+                new Date(view.lastImport.startedAt),
+              )}
+              , did not finish. Reason recorded then: {view.lastImport.reason} Your saved region was
+              not changed. Review the current settings before saving.
+            </p>
+          )}
           <details className="region-settings-disclosure" open={openReviewSection === 'region'}>
             {/* biome-ignore lint/a11y/noStaticElementInteractions: summary is the native disclosure control. */}
             <summary
@@ -1310,8 +1320,8 @@ export function TerritoryEditor({
                     <div className="import-quality-warning">
                       <strong>Some roads need review</strong>
                       <p>
-                        Include any residential streets that should be covered. Tract estimates may
-                        be low in some areas.
+                        {savedWorkspace.import.quality.warnings.join(' ')} Include any residential
+                        streets that should be covered. Tract estimates may be low in some areas.
                       </p>
                       <button
                         className="quality-road-review-action"

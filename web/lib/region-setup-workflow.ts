@@ -83,6 +83,9 @@ type RegionSetupApartmentState = {
   failure: ApartmentSaveFailure | null;
 };
 
+/** An earlier import that ended without replacing the saved region. Its draft is never restored. */
+export type RegionSetupLastImport = { startedAt: string; reason: string };
+
 export type RegionSetupReadyView = {
   kind: 'ready';
   accepted: TerritoryWorkspace;
@@ -98,6 +101,7 @@ export type RegionSetupReadyView = {
   operation: RegionSetupOperation;
   addressLookup: RegionSetupAddressLookup;
   apartment: RegionSetupApartmentState | null;
+  lastImport: RegionSetupLastImport | null;
   notice: string;
 };
 
@@ -157,6 +161,7 @@ type InternalState = {
   operation: RegionSetupOperation;
   addressLookup: RegionSetupAddressLookup;
   apartment: RegionSetupApartmentState;
+  lastImport: RegionSetupLastImport | null;
   notice: string;
 };
 
@@ -438,6 +443,15 @@ function importFailureMessage(job: TerritoryImportJob): string {
   );
 }
 
+function lastImportFrom(job: TerritoryImportJob): RegionSetupLastImport | null {
+  // SQLite timestamps are UTC without a zone. An interruption is recorded only when it is next
+  // observed, so the start is the only date that is accurate for every attempt.
+  const started = new Date(`${job.createdAt.replace(' ', 'T')}Z`);
+  return Number.isNaN(started.getTime())
+    ? null
+    : { startedAt: started.toISOString(), reason: importFailureMessage(job) };
+}
+
 /** Reapplies the edits made since `base` on top of `next`; without edits the result is `next`. */
 function rebaseDraft(
   base: TerritoryDraftInput,
@@ -481,6 +495,7 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
     operation: { kind: 'idle' },
     addressLookup: { kind: 'idle', candidate: null },
     apartment: { savingId: null, failure: null },
+    lastImport: null,
     notice: 'Saved region loaded.',
   };
   let snapshot: RegionSetupView = { kind: 'loading', operation: { kind: 'idle' } };
@@ -544,6 +559,7 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
       operation: state.operation,
       addressLookup: state.addressLookup,
       apartment: APARTMENTS_ENABLED ? state.apartment : null,
+      lastImport: state.lastImport,
       notice: state.notice,
     };
   }
@@ -712,7 +728,12 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
       if (!trackedJobId) {
         // A church with a saved region may have saved again since this attempt ended, so an old
         // failure must not bring its settings back. During first setup nothing newer can exist.
-        if (!running && (!state.setupRequired || state.operation.kind === 'failed')) return;
+        if (!running && !state.setupRequired) {
+          state.lastImport = lastImportFrom(job);
+          publish();
+          return;
+        }
+        if (!running && state.operation.kind === 'failed') return;
         state.draft = rebaseDraft(
           territoryDraftFromWorkspace(state.accepted),
           state.draft,
@@ -758,6 +779,7 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
   async function initialize(activeGeneration: number): Promise<void> {
     state.load = 'loading';
     state.loadError = '';
+    state.lastImport = null;
     trackedJobId = null;
     persistedJobDraft = null;
     discoveryPending = true;
@@ -807,6 +829,7 @@ export function createRegionSetupWorkflow(options: WorkflowOptions): RegionSetup
     retryDraft = cloneDraft(attemptedDraft);
     retryAfter = after;
     state.operation = { kind: 'saving', target };
+    state.lastImport = null;
     state.notice = 'Saving changes…';
     publish();
 
