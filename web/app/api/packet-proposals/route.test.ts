@@ -192,7 +192,8 @@ test('POST rejects malformed and inexact packet requests without mutation', asyn
   });
 });
 
-test('POST hides unexpected database failures', async () => {
+test('POST hides unexpected database failures', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
   await withDatabase(async (filename) => {
     rmSync(filename);
     const response = await POST(request({ requests: [{ quantity: 1, targetHomes: 15 }] }));
@@ -200,5 +201,9 @@ test('POST hides unexpected database failures', async () => {
     assert.deepEqual(await response.json(), {
       error: 'Could not generate packet proposals',
     });
+    assert.deepEqual(
+      log.mock.calls.map((call) => call.arguments),
+      [['{"event":"route_failure","operation":"packet_proposals","category":"database"}']],
+    );
   });
 });

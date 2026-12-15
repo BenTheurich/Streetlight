@@ -6,6 +6,7 @@ import {
   parsePacketFinalizationInput,
 } from '../../../../lib/packet-finalization.ts';
 import { finalizePacketBatch } from '../../../../lib/packet-persistence.ts';
+import { logRouteFailure } from '../../../../lib/route-diagnostics.ts';
 
 export async function finalizePacketBatchRequest(request: Request): Promise<Response> {
   let input: PacketFinalizationInput;
@@ -29,6 +30,7 @@ export async function finalizePacketBatchRequest(request: Request): Promise<Resp
         activity,
       );
     }
+    logRouteFailure('batch_finalization', error);
     return withAccountActivity(
       Response.json({ error: 'Could not finalize packet batch' }, { status: 500 }),
       activity,

@@ -7,6 +7,7 @@ import {
   parsePacketSizeRequests,
 } from '../../../lib/packet-selection.ts';
 import { applyMvpCapabilities } from '../../../lib/product-capabilities.ts';
+import { logRouteFailure } from '../../../lib/route-diagnostics.ts';
 
 export async function proposePackets(request: Request): Promise<Response> {
   let requests: PacketSizeRequest[];
@@ -31,7 +32,8 @@ export async function proposePackets(request: Request): Promise<Response> {
     return Response.json(
       withProposalFingerprint(generatePacketProposals({ ...workspace, requests })),
     );
-  } catch {
+  } catch (error) {
+    logRouteFailure('packet_proposals', error);
     return Response.json({ error: 'Could not generate packet proposals' }, { status: 500 });
   }
 }

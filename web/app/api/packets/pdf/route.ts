@@ -7,6 +7,7 @@ import type { PacketDownloadSelection } from '../../../../lib/packet-finalizatio
 import { renderPacketPdf } from '../../../../lib/packet-pdf.ts';
 import { getPacketDownloadSelection } from '../../../../lib/packet-persistence.ts';
 import { getChurchPrintoutSettings } from '../../../../lib/printout-settings-persistence.ts';
+import { logRouteFailure } from '../../../../lib/route-diagnostics.ts';
 
 type PacketPdfOptions = {
   renderMaps?: (selection: PacketDownloadSelection) => Promise<Map<string, Uint8Array>>;
@@ -65,11 +66,13 @@ export async function getPacketPdf(
       return Response.json({ error: 'No packets available' }, { status: 404 });
     }
     if (error instanceof Error && error.message.startsWith('Could not render packet maps')) {
+      logRouteFailure('pdf_preparation', error, 'map_rendering');
       return withAccountActivity(
         Response.json({ error: 'Could not render packet maps' }, { status: 502 }),
         { targetId },
       );
     }
+    logRouteFailure('pdf_preparation', error);
     return withAccountActivity(
       Response.json({ error: 'Could not create packet PDF' }, { status: 500 }),
       { targetId },

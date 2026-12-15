@@ -4,7 +4,8 @@ Streetlight is a web application for churches that organize house-to-house tract
 
 Read [PRODUCT.md](PRODUCT.md) for the approved product definition and founder decisions.
 Read [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) for the phased build and current status.
-For the live pilot, start with [DEPLOYMENT.md](DEPLOYMENT.md) for redeployment and recovery.
+For the live pilot, start with [DEPLOYMENT.md](DEPLOYMENT.md) for deployment, diagnostics, and rollback.
+Use [docs/BACKUP_RECOVERY.md](docs/BACKUP_RECOVERY.md) for database backup and recovery.
 
 ## Application foundation
 
@@ -54,8 +55,10 @@ persistent `/data` volume. The existing `bentheurich.com` portfolio stays on Git
 Production WorkOS authentication and deployment checks pass. Ben approved Phase 12 on
 September 7, 2026. Phase 13, the founder-church pilot, is next. Pilot data exists only on
 `gb-dev`; configure backups and prove recovery from an off-machine copy before a real release.
-Follow [the deployment runbook](docs/PHASE_12_DEPLOYMENT_REVIEW.md) and
+Follow [the deployment runbook](DEPLOYMENT.md#redeploy-an-application-change) and
 [production configuration](ENVIRONMENTS.md#phase-12-production-configuration) before deploying.
+Unexpected packet, reconciliation, and Coverage failures write a fixed operation and category to the
+server log, without error text or church data. See [route failure logs](DEPLOYMENT.md#route-failure-logs).
 
 The Overture import needs network access but no API key. It uses `python` by default.
 Set `STREETLIGHT_PYTHON` only when `python` is not the desired executable.
@@ -148,7 +151,7 @@ a region reimport.
 ## Tests
 
 `pnpm test` discovers `.test.ts` and `.test.mjs` files under `web/app`, `web/components`, `web/db`,
-and `web/lib`, plus the configuration tests in `web`. The existing TSX registration supports
+and `web/lib`, plus the configuration and production smoke-command tests in `web`. The existing TSX registration supports
 rendered React checks in the same run. New tests in those directories need no package-script edit.
 The root command also runs the Python launcher and importer suites. Test fixtures use disposable
 databases and fake provider calls; they do not create WorkOS organizations or send invitations.
