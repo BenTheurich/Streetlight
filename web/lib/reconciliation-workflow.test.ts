@@ -10,6 +10,7 @@ import type {
 import {
   createReconciliationWorkflow,
   type ReconciliationTransport,
+  type ReconciliationWorkflow,
 } from './reconciliation-workflow.ts';
 
 function packet(
@@ -57,6 +58,20 @@ function transportWith(overrides: Partial<ReconciliationTransport> = {}): Reconc
   };
 }
 
+function ready(workflow: ReconciliationWorkflow) {
+  const snapshot = workflow.getSnapshot();
+  assert.equal(snapshot.kind, 'ready');
+  if (snapshot.kind !== 'ready') throw new Error('workflow is not ready');
+  return snapshot;
+}
+
+function workflowWith(overrides: Partial<ReconciliationTransport>) {
+  return createReconciliationWorkflow({
+    onAccepted: () => Promise.resolve(),
+    transport: transportWith(overrides),
+  });
+}
+
 test('a malformed successful load is unavailable instead of becoming accepted state', async () => {
   const transport: ReconciliationTransport = {
     load: () => Promise.resolve(Response.json({ batches: [] })),
@@ -73,6 +88,7 @@ test('a malformed successful load is unavailable instead of becoming accepted st
   assert.deepEqual(workflow.getSnapshot(), {
     kind: 'unavailable',
     message: 'Could not load packet reconciliation',
+    signInRequired: false,
   });
 });
 
@@ -90,7 +106,7 @@ test('one workflow owns choices, exact reconciliation retry, and accepted replac
         submissions.push(structuredClone(submission));
         attempts += 1;
         return attempts === 1
-          ? Response.json({ error: 'Reconciliation changed' }, { status: 409 })
+          ? Response.json({ error: 'Sign in required' }, { status: 401 })
           : Response.json(accepted);
       },
     }),
@@ -107,6 +123,7 @@ test('one workflow owns choices, exact reconciliation retry, and accepted replac
   if (rejected.kind !== 'ready') return;
   assert.equal(rejected.feedback?.operation, 'confirm');
   assert.equal(rejected.feedback?.recovery, 'retry');
+  assert.equal(rejected.signInRequired, true);
   assert.equal(rejected.draft.reviewing, true);
   assert.deepEqual(
     [...rejected.draft.outcomes],
@@ -127,17 +144,22 @@ test('one workflow owns choices, exact reconciliation retry, and accepted replac
   assert.deepEqual([...saved.draft.outcomes], []);
   assert.equal(saved.draft.reviewing, false);
   assert.equal(saved.feedback?.headline, 'Reconciliation saved');
+  assert.equal(saved.signInRequired, false);
 });
 
-test('an uncertain reconciliation locks mutations and reloads instead of replaying', async () => {
+test('an uncertain reconciliation locks mutations and reloads data without losing choices', async () => {
   let reconciliations = 0;
-  let reloads = 0;
+  let loads = 0;
+  let coverageRefreshes = 0;
   const workflow = createReconciliationWorkflow({
-    onAccepted: () => Promise.resolve(),
-    reload: () => {
-      reloads += 1;
+    onAccepted: async () => {
+      coverageRefreshes += 1;
     },
     transport: transportWith({
+      load: async () => {
+        loads += 1;
+        return Response.json(workspace());
+      },
       reconcile: async () => {
         reconciliations += 1;
         return Response.json({ unexpected: true });
@@ -166,8 +188,14 @@ test('an uncertain reconciliation locks mutations and reloads instead of replayi
     ],
   );
   await workflow.act({ kind: 'recover', operation: 'confirm' });
-  assert.equal(reloads, 1);
+  assert.equal(loads, 2);
+  assert.equal(coverageRefreshes, 1);
   assert.equal(reconciliations, 1);
+  const verified = ready(workflow);
+  assert.equal(verified.mutationControlsDisabled, false);
+  assert.equal(verified.draft.outcomes.size, 2);
+  assert.equal(verified.draft.reviewing, false);
+  assert.equal(verified.sync?.kind, 'updated');
 });
 
 test('correction recovery retries the exact whole-packet undo', async () => {
@@ -188,7 +216,7 @@ test('correction recovery retries the exact whole-packet undo', async () => {
         return corrections === 1
           ? Response.json(corrected)
           : corrections === 2
-            ? Response.json({ error: 'Reservation conflict' }, { status: 409 })
+            ? Response.json({ error: 'Sign in required' }, { status: 401 })
             : Response.json(restored);
       },
     }),
@@ -410,3 +438,210 @@ for (const operation of ['confirm', 'correct'] as const) {
     assert.equal(accepted.mutationControlsDisabled, false);
   });
 }
+
+test('reopening after finalization loads the new batch and keeps unsaved choices', async () => {
+  const initial = workspace();
+  assert.ok(initial.batch);
+  const { packets: _packets, ...summary } = initial.batch;
+  const newest = { ...summary, id: 'batch-new', finalizedAt: '2026-08-27T12:00:00.000Z' };
+  let current = initial;
+  const selections: ReconciliationSelection[] = [];
+  const workflow = workflowWith({
+    load: async (selection = {}) => {
+      selections.push(selection);
+      return Response.json(current);
+    },
+  });
+  await workflow.act({ kind: 'load' });
+  await workflow.act({ kind: 'outcome', packetId: 'packet-a', outcome: 'discarded' });
+  current = {
+    ...initial,
+    asOf: '2026-08-27',
+    defaultBatchId: newest.id,
+    batches: [newest, ...initial.batches],
+  };
+
+  const reopening = workflow.act({ kind: 'load' });
+  assert.equal(ready(workflow).sync?.kind, 'refreshing');
+  await workflow.act({ kind: 'outcome', packetId: 'packet-b', outcome: 'still-here' });
+  await reopening;
+
+  assert.deepEqual(selections[1], { view: 'active', batchId: 'batch-a' });
+  const reopened = ready(workflow);
+  assert.deepEqual(
+    reopened.projection.activeBatches.map(({ id }) => id),
+    ['batch-new', 'batch-a'],
+  );
+  assert.equal(reopened.accepted.asOf, '2026-08-27');
+  assert.equal(reopened.draft.batchId, 'batch-a');
+  assert.deepEqual(
+    [...reopened.draft.outcomes],
+    [
+      ['packet-a', 'discarded'],
+      ['packet-b', 'still-here'],
+    ],
+  );
+  assert.equal(reopened.sync, null);
+});
+
+test('reopening an empty workspace shows the first finalized batch', async () => {
+  let current: ReconciliationWorkspace = { ...workspace(), batches: [], batch: null };
+  const workflow = workflowWith({ load: async () => Response.json(current) });
+  await workflow.act({ kind: 'load' });
+  current = workspace();
+  await workflow.act({ kind: 'load' });
+  assert.equal(ready(workflow).projection.batch?.id, 'batch-a');
+});
+
+test('a stale conflict reloads, drops only finished packets, and submits the current batch', async () => {
+  let current = workspace();
+  const submissions: ReconciliationSubmission[] = [];
+  const workflow = workflowWith({
+    load: async () => Response.json(current),
+    reconcile: async (submission) => {
+      submissions.push(submission);
+      return submissions.length === 1
+        ? Response.json({ error: 'Reconciliation changed.' }, { status: 409 })
+        : Response.json(workspace([packet('packet-a', 'completed'), packet('packet-b')]));
+    },
+  });
+  await workflow.act({ kind: 'load' });
+  await workflow.act({ kind: 'outcome', packetId: 'packet-a', outcome: 'discarded' });
+  await workflow.act({ kind: 'outcome', packetId: 'packet-b', outcome: 'still-here' });
+  await workflow.act({ kind: 'review', reviewing: true });
+  await workflow.act({ kind: 'confirm' });
+  const conflict = ready(workflow);
+  assert.equal(conflict.feedback?.recovery, 'reload');
+  assert.equal(conflict.mutationControlsDisabled, true);
+  await workflow.act({ kind: 'confirm' });
+  assert.equal(submissions.length, 1);
+
+  current = workspace([packet('packet-a', 'completed'), packet('packet-b')]);
+  await workflow.act({ kind: 'recover', operation: 'confirm' });
+  const reloaded = ready(workflow);
+  assert.equal(reloaded.feedback, null);
+  assert.equal(reloaded.draft.reviewing, false);
+  assert.deepEqual([...reloaded.draft.outcomes], [['packet-b', 'still-here']]);
+  assert.equal(reloaded.sync?.kind, 'updated');
+
+  await workflow.act({ kind: 'confirm' });
+  assert.deepEqual(submissions[1], {
+    batchId: 'batch-a',
+    decisions: [{ packetId: 'packet-b', outcome: 'still-here' }],
+  });
+});
+
+test('a failed conflict reload keeps mutations locked and choices selected', async () => {
+  let loads = 0;
+  const workflow = workflowWith({
+    load: async () => {
+      loads += 1;
+      return loads === 1
+        ? Response.json(workspace())
+        : Response.json({ error: 'Sign in required' }, { status: 401 });
+    },
+    reconcile: async () => Response.json({ error: 'Changed' }, { status: 409 }),
+  });
+  await workflow.act({ kind: 'load' });
+  await workflow.act({ kind: 'all-outcomes', outcome: 'taken' });
+  await workflow.act({ kind: 'confirm' });
+  await workflow.act({ kind: 'recover', operation: 'confirm' });
+  const failed = ready(workflow);
+  assert.equal(failed.sync?.kind, 'failed');
+  assert.equal(failed.signInRequired, true);
+  assert.equal(failed.mutationControlsDisabled, true);
+  assert.equal(failed.draft.outcomes.size, 2);
+});
+
+test('review rereads the batch and returns to the list when packets changed', async () => {
+  let current = workspace();
+  const workflow = workflowWith({ load: async () => Response.json(current) });
+  await workflow.act({ kind: 'load' });
+  await workflow.act({ kind: 'all-outcomes', outcome: 'taken' });
+  current = { ...workspace(), asOf: '2026-08-27' };
+  await workflow.act({ kind: 'review', reviewing: true });
+  assert.equal(ready(workflow).draft.reviewing, true);
+  assert.equal(ready(workflow).accepted.asOf, '2026-08-27');
+
+  await workflow.act({ kind: 'review', reviewing: false });
+  current = workspace([packet('packet-a', 'cancelled'), packet('packet-b')]);
+  await workflow.act({ kind: 'review', reviewing: true });
+  const changed = ready(workflow);
+  assert.equal(changed.draft.reviewing, false);
+  assert.equal(changed.sync?.kind, 'updated');
+  assert.deepEqual([...changed.draft.outcomes], [['packet-b', 'taken']]);
+});
+
+test('the saved message reports the recorded date, not the date loaded before midnight', async () => {
+  const recorded = (id: string) => ({ ...packet(id, 'completed'), completedOn: '2026-08-27' });
+  const workflow = workflowWith({
+    // An idempotent replay can report a later current date than the recorded coverage date.
+    reconcile: async () =>
+      Response.json({
+        ...workspace([recorded('packet-a'), recorded('packet-b')]),
+        asOf: '2026-08-28',
+      }),
+  });
+  await workflow.act({ kind: 'load' });
+  await workflow.act({ kind: 'all-outcomes', outcome: 'taken' });
+  await workflow.act({ kind: 'confirm' });
+  assert.match(ready(workflow).feedback?.detail ?? '', /27/);
+  assert.doesNotMatch(ready(workflow).feedback?.detail ?? '', /26,|28/);
+});
+
+test('a refresh that started before a save cannot replace the saved result', async () => {
+  let finish: (response: Response) => void = () => undefined;
+  let loads = 0;
+  const workflow = workflowWith({
+    load: () => {
+      loads += 1;
+      return loads === 1
+        ? Promise.resolve(Response.json(workspace([packet('packet-a', 'completed')])))
+        : new Promise((resolve) => {
+            finish = resolve;
+          });
+    },
+    correct: async () => Response.json(workspace([packet('packet-a')])),
+  });
+  await workflow.act({ kind: 'load' });
+  const refresh = workflow.act({ kind: 'load' });
+  await workflow.act({ kind: 'correct', attempt: { packetId: 'packet-a', coveredOn: null } });
+  finish(Response.json(workspace([packet('packet-a', 'completed')])));
+  await refresh;
+  assert.equal(ready(workflow).accepted.batch?.packets[0]?.status, 'active');
+  assert.equal(ready(workflow).sync, null);
+});
+
+test('viewing history keeps unsaved active choices', async () => {
+  const workflow = workflowWith({
+    load: async () =>
+      Response.json(workspace([packet('packet-a'), packet('packet-old', 'completed')])),
+  });
+  await workflow.act({ kind: 'load' });
+  await workflow.act({ kind: 'outcome', packetId: 'packet-a', outcome: 'still-here' });
+  await workflow.act({ kind: 'view', view: 'history' });
+  await workflow.act({ kind: 'view', view: 'active' });
+  assert.deepEqual([...ready(workflow).draft.outcomes], [['packet-a', 'still-here']]);
+});
+
+test('a conflicting correction offers a reload instead of repeating the request', async () => {
+  let corrections = 0;
+  let loads = 0;
+  const workflow = workflowWith({
+    load: async () => {
+      loads += 1;
+      return Response.json(workspace([packet('packet-a', 'completed')]));
+    },
+    correct: async () => {
+      corrections += 1;
+      return Response.json({ error: 'Packet is not completed' }, { status: 409 });
+    },
+  });
+  await workflow.act({ kind: 'load' });
+  await workflow.act({ kind: 'correct', attempt: { packetId: 'packet-a', coveredOn: null } });
+  assert.equal(ready(workflow).feedback?.recovery, 'reload');
+  await workflow.act({ kind: 'recover', operation: 'correction', packetId: 'packet-a' });
+  assert.equal(corrections, 1);
+  assert.equal(loads, 2);
+  assert.equal(ready(workflow).feedback, null);
+});
