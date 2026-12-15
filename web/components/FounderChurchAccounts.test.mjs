@@ -129,7 +129,7 @@ test('founder overview shows setup, saved territory, truthful packet counts, act
     '10 finalized',
     '3 active',
     '5 completed',
-    '2 cancelled',
+    '2 discarded',
     'Batch finalized',
     '1 current issue',
     'Refresh accounts',

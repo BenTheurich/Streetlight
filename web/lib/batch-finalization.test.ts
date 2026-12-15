@@ -247,7 +247,7 @@ test('finalization stores the reviewed packet and reserves every segment atomica
     assert.equal(finalized.name, 'Summer Outreach');
     assert.equal(finalized.packetCount, 1);
     assert.equal(finalized.estimatedHomes, 16);
-    assert.match(finalized.packets[0].code, /^TEM-20260728-[A-Z0-9]{6}-001$/);
+    assert.match(finalized.packets[0].code, /^SL-20260728-[A-Z0-9]{6}-001$/);
     assert.deepEqual(getCoverageWorkspace(filename, '2026-07-28').latestBatch, {
       id: finalized.id,
       name: 'Summer Outreach',
@@ -413,6 +413,30 @@ test('download scopes return the newest complete batch or all active packets old
         buildingIds: generation.buildings.map(({ sourceId }) => sourceId),
       })),
       [{ importGeneration: 1, buildingIds: ['building-generation-one'] }],
+    );
+  });
+});
+
+test('finalizing new packets leaves legacy packet codes unchanged and downloadable', () => {
+  withDatabase((filename) => {
+    preparePacketGraph(filename);
+    const options = { filename, now: new Date('2026-07-28T19:30:00.000Z'), asOf: '2026-07-28' };
+    const legacy = finalizePacketBatch(reviewedInput(filename), options);
+    const database = openDatabase(filename);
+    database
+      .prepare("UPDATE packets SET packet_code = 'TEM-20260728-ABC123-001' WHERE id = ?")
+      .run(legacy.packets[0].id);
+    database.close();
+
+    const added = finalizePacketBatch(reviewedInput(filename), {
+      ...options,
+      now: new Date('2026-07-28T20:30:00.000Z'),
+    });
+
+    assert.match(added.packets[0].code, /^SL-20260728-[A-Z0-9]{6}-001$/);
+    assert.deepEqual(
+      getPacketDownloadSelection('active', filename).packets.map(({ code }) => code),
+      ['TEM-20260728-ABC123-001', added.packets[0].code],
     );
   });
 });

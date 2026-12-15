@@ -1,6 +1,13 @@
 'use client';
 
-import { type FormEvent, useEffect, useRef, useState } from 'react';
+import {
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import type { CoverageThresholds, CoverageWorkspace } from '@/lib/coverage';
 import { APARTMENTS_ENABLED } from '@/lib/product-capabilities';
 
@@ -19,15 +26,19 @@ const fields: Array<{ key: keyof CoverageThresholds; label: string }> = [
   { key: 'redAfterDays', label: 'Red starts at' },
 ];
 
-export function HeatmapSettingsOverlay({
-  open,
+// Mounting per opening gives each opening a fresh draft that later workspace updates cannot replace.
+export function HeatmapSettingsOverlay({ open, ...settings }: HeatmapSettingsOverlayProps) {
+  return open ? <HeatmapSettingsDialog {...settings} /> : null;
+}
+
+function HeatmapSettingsDialog({
   showApartmentMarkers,
   thresholds,
   onClose,
   onSaved,
   onShowApartmentMarkersChange,
-}: HeatmapSettingsOverlayProps) {
-  const dialogRef = useRef<HTMLElement>(null);
+}: Omit<HeatmapSettingsOverlayProps, 'open'>) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const firstInputRef = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState({
     yellowAfterDays: String(thresholds.yellowAfterDays),
@@ -36,57 +47,55 @@ export function HeatmapSettingsOverlay({
   });
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const submittedFromRef = useRef<HTMLElement | null>(null);
+
+  function dismiss() {
+    if (!saving) onClose();
+  }
+
+  // Closing before React removes the dialog lets the browser return focus to the control that opened it.
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    dialog?.showModal();
+    firstInputRef.current?.focus();
+    return () => {
+      if (dialog?.open) dialog.close();
+    };
+  }, []);
 
   useEffect(() => {
-    if (!open) return;
-    const previouslyFocused = document.activeElement as HTMLElement | null;
-    setDraft({
-      yellowAfterDays: String(thresholds.yellowAfterDays),
-      orangeAfterDays: String(thresholds.orangeAfterDays),
-      redAfterDays: String(thresholds.redAfterDays),
-    });
-    setError('');
-    const frame = requestAnimationFrame(() => firstInputRef.current?.focus());
-
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onClose();
-        return;
-      }
-      if (event.key !== 'Tab' || !dialogRef.current) return;
-      const controls = Array.from(
-        dialogRef.current.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), input:not(:disabled)',
-        ),
-      );
-      const first = controls[0];
-      const last = controls.at(-1);
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last?.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first?.focus();
-      }
+    if (!saving) {
+      submittedFromRef.current?.focus();
+      return;
     }
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      cancelAnimationFrame(frame);
-      window.removeEventListener('keydown', handleKeyDown);
-      previouslyFocused?.focus();
+    // Disabling the fields drops their focus; keep it in the dialog until the save settles.
+    dialogRef.current?.focus();
+    // Browsers force a dialog closed on repeated Escape even when cancel is prevented.
+    const holdOpen = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') event.preventDefault();
     };
-  }, [
-    onClose,
-    open,
-    thresholds.orangeAfterDays,
-    thresholds.redAfterDays,
-    thresholds.yellowAfterDays,
-  ]);
+    document.addEventListener('keydown', holdOpen);
+    return () => document.removeEventListener('keydown', holdOpen);
+  }, [saving]);
+
+  // The browser keeps focus out of the page behind the dialog; this only wraps Tab at its ends.
+  function wrapTab(event: ReactKeyboardEvent<HTMLDialogElement>) {
+    if (event.key !== 'Tab') return;
+    const controls = Array.from(
+      event.currentTarget.querySelectorAll<HTMLElement>(
+        'button:not(:disabled, [tabindex="-1"]), input:not(:disabled)',
+      ),
+    );
+    const edge = event.shiftKey ? controls[0] : controls.at(-1);
+    const active = document.activeElement as HTMLElement;
+    if (active !== edge && controls.includes(active)) return;
+    event.preventDefault();
+    (event.shiftKey ? controls.at(-1) : controls[0])?.focus();
+  }
 
   async function saveRanges(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    submittedFromRef.current = document.activeElement as HTMLElement | null;
     setSaving(true);
     setError('');
     try {
@@ -112,30 +121,41 @@ export function HeatmapSettingsOverlay({
     }
   }
 
-  if (!open) return null;
-
   return (
-    <div className="heatmap-settings-overlay">
+    <dialog
+      aria-labelledby="heatmap-settings-title"
+      aria-modal="true"
+      className="heatmap-settings-overlay"
+      onCancel={(event) => {
+        event.preventDefault();
+        dismiss();
+      }}
+      onClose={(event) => {
+        // Keep the dialog and the workspace in step if the browser closes the dialog on its own.
+        const dialog = event.currentTarget;
+        if (dialog.open || !dialog.isConnected) return;
+        if (saving) dialog.showModal();
+        else onClose();
+      }}
+      onKeyDown={wrapTab}
+      ref={dialogRef}
+      tabIndex={-1}
+    >
       <button
         aria-label="Dismiss map settings"
         className="heatmap-settings-backdrop"
-        onClick={onClose}
+        onClick={dismiss}
         tabIndex={-1}
         type="button"
       />
-      <section
-        aria-labelledby="heatmap-settings-title"
-        aria-modal="true"
-        className="heatmap-settings-dialog"
-        ref={dialogRef}
-        role="dialog"
-      >
+      <div className="heatmap-settings-dialog">
         <header>
           <h2 id="heatmap-settings-title">Map settings</h2>
           <button
             aria-label="Close map settings"
             className="icon-button"
-            onClick={onClose}
+            disabled={saving}
+            onClick={dismiss}
             type="button"
           >
             <svg aria-hidden="true" viewBox="0 0 24 24">
@@ -152,6 +172,7 @@ export function HeatmapSettingsOverlay({
                 <input
                   aria-describedby={error ? 'heatmap-settings-error' : undefined}
                   aria-invalid={error ? true : undefined}
+                  disabled={saving}
                   inputMode="numeric"
                   max="3650"
                   min="1"
@@ -190,15 +211,15 @@ export function HeatmapSettingsOverlay({
             </section>
           )}
           <div className="heatmap-settings-actions">
-            <button className="secondary" disabled={saving} onClick={onClose} type="button">
-              Close
+            <button className="secondary" disabled={saving} onClick={dismiss} type="button">
+              Cancel
             </button>
             <button disabled={saving} type="submit">
               {saving ? 'Saving…' : 'Save ranges'}
             </button>
           </div>
         </form>
-      </section>
-    </div>
+      </div>
+    </dialog>
   );
 }

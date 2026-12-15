@@ -258,7 +258,7 @@ export function FounderChurchDetail({ church }: { church: FounderChurchAccount }
                 <dd>{number(church.packets.completed)}</dd>
               </div>
               <div>
-                <dt>Cancelled packets</dt>
+                <dt>Discarded packets</dt>
                 <dd>{number(church.packets.cancelled)}</dd>
               </div>
               <div>
@@ -272,7 +272,7 @@ export function FounderChurchDetail({ church }: { church: FounderChurchAccount }
             </dl>
             <p className="founder-explanation">
               Finalized assignments count once. Previews and PDF retries do not add packets. A
-              prepared PDF does not confirm printing. Completed and cancelled packets remain
+              prepared PDF does not confirm printing. Completed and discarded packets remain
               separate.
             </p>
             <p className="founder-explanation">
@@ -638,7 +638,7 @@ export function FounderChurchAccounts({
                         <span className="founder-row-secondary">
                           {number(church.packets.active)} active ·{' '}
                           {number(church.packets.completed)} completed ·{' '}
-                          {number(church.packets.cancelled)} cancelled
+                          {number(church.packets.cancelled)} discarded
                         </span>
                       </td>
                       <td>

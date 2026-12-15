@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { type FocusEvent, useEffect, useRef, useState } from 'react';
 import type { StreetlightMapType } from '@/lib/google-maps-browser';
 
 export function MapLayersControl({
@@ -13,9 +13,13 @@ export function MapLayersControl({
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const openedByKeyboardRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
+    if (openedByKeyboardRef.current) {
+      rootRef.current?.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus();
+    }
     const closeFromOutside = (event: PointerEvent) => {
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
     };
@@ -32,6 +36,10 @@ export function MapLayersControl({
     };
   }, [open]);
 
+  function closeWhenFocusLeaves(event: FocusEvent<HTMLDivElement>) {
+    if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+  }
+
   function choose(next: StreetlightMapType) {
     onChange(next);
     setOpen(false);
@@ -39,7 +47,8 @@ export function MapLayersControl({
   }
 
   return (
-    <div className="layers-control" ref={rootRef}>
+    // biome-ignore lint/a11y/noStaticElementInteractions: observes focus leaving the native controls inside.
+    <div className="layers-control" onBlur={closeWhenFocusLeaves} ref={rootRef}>
       {open && (
         <fieldset className="layers-chooser" id="map-layers-chooser">
           <legend className="sr-only">Map view</legend>
@@ -65,7 +74,11 @@ export function MapLayersControl({
         aria-expanded={open}
         aria-label="Choose map view"
         className="layers-trigger"
-        onClick={() => setOpen((current) => !current)}
+        onClick={(event) => {
+          // Enter and Space produce a click with no pointer count.
+          openedByKeyboardRef.current = event.detail === 0;
+          setOpen((current) => !current);
+        }}
         ref={triggerRef}
         type="button"
       >

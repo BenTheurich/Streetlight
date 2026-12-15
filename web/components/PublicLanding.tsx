@@ -113,9 +113,9 @@ export function PublicLanding() {
             </div>
             <DesktopStoryImage
               className="anchor-paper real-packet"
-              src="/landing/packet-page-v2.webp"
-              width="748"
-              height="968"
+              src="/landing/packet-page-v3.webp"
+              width="1224"
+              height="1584"
               alt=""
             />
           </div>
@@ -227,17 +227,42 @@ export function PublicLanding() {
             >
               Streetlight starts new packets with the streets that have waited longest for outreach.
             </CompactBeat>
-            <CompactBeat title="Turn need into clear assignments.">
-              Streetlight groups connected streets into packets based on the approximate number of
-              homes you choose.
-            </CompactBeat>
+            <article className="compact-beat compact-beat-proposal">
+              <figure>
+                <Image
+                  src="/landing/packet-map-mobile.webp"
+                  sizes="(max-width: 760px) calc(100vw - 40px), 42vw"
+                  width={720}
+                  height={450}
+                  loading="lazy"
+                  alt="A coverage map with waiting streets in red and one connected group outlined in blue as a proposed packet"
+                />
+                <figcaption className="compact-map-key">
+                  <span>
+                    <i className="key-overdue" aria-hidden="true" />
+                    Streets waiting
+                  </span>
+                  <span>
+                    <i className="key-packet" aria-hidden="true" />
+                    Proposed packet
+                  </span>
+                </figcaption>
+              </figure>
+              <div>
+                <h2>Turn need into clear assignments.</h2>
+                <p>
+                  Streetlight groups connected streets into packets based on the approximate number
+                  of homes you choose.
+                </p>
+              </div>
+            </article>
             <article className="compact-beat compact-beat-packet">
               <figure>
                 <Image
-                  src="/landing/packet-page-v2.webp"
+                  src="/landing/packet-page-v3.webp"
                   sizes="(max-width: 760px) min(78vw, 300px), 300px"
-                  width={748}
-                  height={968}
+                  width={1224}
+                  height={1584}
                   loading="lazy"
                   alt="A printable Streetlight outreach packet"
                 />
@@ -278,10 +303,10 @@ export function PublicLanding() {
             </figure>
             <figure className="packet-proof" data-reveal="packet">
               <Image
-                src="/landing/packet-page-v2.webp"
+                src="/landing/packet-page-v3.webp"
                 sizes="(max-width: 760px) min(calc(78vw - 31px), 320px), min(30vw, 350px)"
-                width={748}
-                height={968}
+                width={1224}
+                height={1584}
                 loading="lazy"
                 alt="A one-page Streetlight outreach packet with estimated tracts, a starting address, QR code, and highlighted street map"
               />
@@ -304,8 +329,8 @@ export function PublicLanding() {
             <li>
               <strong>Reconcile</strong>
               <p>
-                Check which paper packets are still on the table, then confirm the others as
-                completed.
+                Compare the list with the sheets left on the table. Mark each packet Still here,
+                Taken, or Discarded, then confirm.
               </p>
             </li>
           </ol>
@@ -364,7 +389,12 @@ export function PublicLanding() {
 
       <PublicSiteFooter />
 
-      <dialog className="pilot-drawer" id="pilot-dialog" aria-labelledby="pilot-dialog-title">
+      <dialog
+        className="pilot-drawer"
+        id="pilot-dialog"
+        aria-labelledby="pilot-dialog-title"
+        aria-describedby="pilot-dialog-description"
+      >
         <button
           className="drawer-close"
           type="button"
@@ -378,7 +408,7 @@ export function PublicLanding() {
             <h2 id="pilot-dialog-title" tabIndex={-1}>
               Request access
             </h2>
-            <p>{PUBLIC_ACCESS_DESCRIPTION}</p>
+            <p id="pilot-dialog-description">{PUBLIC_ACCESS_DESCRIPTION}</p>
           </div>
           <form className="drawer-form">
             <DrawerField

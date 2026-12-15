@@ -290,7 +290,7 @@ button.administrator-account-trigger:not(:disabled):hover {
 
 .administrator-account-menu span {
   color: var(--muted);
-  font-size: 0.62rem;
+  font-size: 0.75rem;
   font-weight: 800;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -298,14 +298,21 @@ button.administrator-account-trigger:not(:disabled):hover {
 
 .administrator-account-menu strong {
   overflow-wrap: anywhere;
-  font-size: 0.76rem;
+  font-size: 0.8125rem;
 }
 
-.administrator-account-menu a {
-  margin-top: 0.45rem;
-  padding-top: 0.75rem;
+.administrator-account .administrator-account-menu a {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
   border-top: 1px solid var(--line);
   color: var(--ink);
+  font-size: 0.8125rem;
+}
+
+.administrator-account .administrator-account-menu a:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
 }
 
 .workspace-tools {
@@ -357,7 +364,7 @@ button.administrator-account-trigger:not(:disabled):hover {
   border-radius: 8px;
   background: transparent;
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   transition: color 160ms ease;
   white-space: nowrap;
 }
@@ -507,6 +514,16 @@ button.administrator-account-trigger:not(:disabled):hover {
   transform: translateX(-50%);
 }
 
+/* On desktop the status centers in the map space left of the legend, which keeps the top right. */
+@media (min-width: 1025px) {
+  .operation-status.global {
+    --status-space: calc(100vw - max(390px, 27vw) - 210px);
+
+    left: calc(var(--status-space) / 2);
+    width: min(620px, calc(var(--status-space) - 30px));
+  }
+}
+
 .operation-status.busy {
   background: var(--warning-surface);
 }
@@ -535,12 +552,12 @@ button.administrator-account-trigger:not(:disabled):hover {
 }
 
 .operation-status-copy strong {
-  font-size: 0.8rem;
+  font-size: 0.875rem;
 }
 
 .operation-status-copy span {
   color: var(--muted);
-  font-size: 0.7rem;
+  font-size: 0.8125rem;
   line-height: 1.4;
 }
 
@@ -740,7 +757,7 @@ button.administrator-account-trigger:not(:disabled):hover {
   border-radius: 8px;
   background: transparent;
   color: var(--ink);
-  font-size: 0.7rem;
+  font-size: 0.75rem;
   text-align: left;
 }
 
@@ -785,8 +802,8 @@ button.administrator-account-trigger:not(:disabled):hover {
   align-items: flex-start;
   gap: 0.4rem;
   padding: 0.6rem 0.7rem;
-  color: #635e56;
-  font-size: 0.65rem;
+  color: var(--muted);
+  font-size: 0.75rem;
   font-weight: 800;
 }
 
@@ -797,6 +814,13 @@ button.administrator-account-trigger:not(:disabled):hover {
   margin-right: 5px;
   border-radius: 5px;
   vertical-align: middle;
+}
+
+/* On narrow desktops the tool switcher reaches the legend and hangs 24px over the map. */
+@media screen and (min-width: 1025px) and (max-width: 1400px) {
+  .territory-page:not(.progress-stage):has(.workspace-tools) .map-legend {
+    top: 32px;
+  }
 }
 
 .map-legend .included {
@@ -816,6 +840,10 @@ button.administrator-account-trigger:not(:disabled):hover {
   z-index: 5;
   bottom: 20px;
   left: 64px;
+}
+
+.map-panel:has(.workspace-map-stack.satellite) .map-selection-tools {
+  bottom: 68px;
 }
 
 .map-selection-tools button {
@@ -882,6 +910,11 @@ button.administrator-account-trigger:not(:disabled):hover {
   display: none;
 }
 
+/* First-time setup has no tabs, so the settings take the flexible row and Save stays at the bottom. */
+.tool-sidebar:has(> .sidebar-scroll:first-child) {
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+
 .sidebar-scroll {
   min-height: 0;
   overflow: auto;
@@ -924,7 +957,7 @@ button.administrator-account-trigger:not(:disabled):hover {
 .sidebar-scroll h2 {
   margin: 0 0 0.55rem;
   color: var(--muted);
-  font-size: 0.7rem;
+  font-size: 0.75rem;
   font-weight: 900;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -972,7 +1005,7 @@ button.administrator-account-trigger:not(:disabled):hover {
 .region-settings-summary-copy span {
   margin-top: 0.18rem;
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   line-height: 1.35;
 }
 
@@ -1090,7 +1123,7 @@ button.administrator-account-trigger:not(:disabled):hover {
 .review-disclosure-meta {
   margin-top: 0.2rem;
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   font-weight: 700;
   line-height: 1.4;
 }
@@ -1138,7 +1171,7 @@ button.administrator-account-trigger:not(:disabled):hover {
 
 .address-card strong {
   min-width: 0;
-  font-size: 0.7rem;
+  font-size: 0.8125rem;
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
@@ -1150,7 +1183,7 @@ button.administrator-account-trigger:not(:disabled):hover {
   border: 0;
   background: transparent;
   color: var(--map-navy);
-  font-size: 0.68rem;
+  font-size: 0.75rem;
 }
 .address-card button:not(:disabled):hover {
   border-color: transparent;
@@ -1198,7 +1231,7 @@ button.administrator-account-trigger:not(:disabled):hover {
 
 .address-editor > label {
   color: var(--muted);
-  font-size: 0.65rem;
+  font-size: 0.75rem;
   font-weight: 800;
 }
 
@@ -1217,7 +1250,7 @@ button.administrator-account-trigger:not(:disabled):hover {
 .address-confirm p {
   display: block;
   margin: 0;
-  font-size: 0.68rem;
+  font-size: 0.8125rem;
   line-height: 1.4;
 }
 
@@ -1235,7 +1268,7 @@ button.administrator-account-trigger:not(:disabled):hover {
 .boundary-shape-control legend {
   margin-bottom: 0.45rem;
   color: var(--muted);
-  font-size: 0.65rem;
+  font-size: 0.75rem;
   font-weight: 900;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -1299,18 +1332,19 @@ button.administrator-account-trigger:not(:disabled):hover {
   align-items: center;
   gap: 0.35rem;
   color: var(--muted);
-  font-size: 0.65rem;
+  font-size: 0.75rem;
 }
 
 .section-row input {
-  width: 62px;
-  min-height: 32px;
+  width: 68px;
+  min-height: 44px;
   padding: 0.35rem 0.4rem;
   text-align: right;
 }
 
 .radius-control > input[type="range"] {
-  min-height: 22px;
+  min-height: 44px;
+  cursor: pointer;
   margin: 0;
   padding: 0;
   border: 0;
@@ -1321,14 +1355,14 @@ button.administrator-account-trigger:not(:disabled):hover {
 .range-labels {
   display: flex;
   justify-content: space-between;
-  color: #948d83;
-  font-size: 0.58rem;
+  color: var(--muted);
+  font-size: 0.75rem;
 }
 
 .field-error {
   margin: 0.45rem 0 0;
   color: var(--red);
-  font-size: 0.65rem;
+  font-size: 0.8125rem;
 }
 
 .road-selection-section .review-disclosure-body {
@@ -1348,14 +1382,14 @@ button.administrator-account-trigger:not(:disabled):hover {
   border-radius: 8px;
   background: var(--warning-surface);
   color: var(--ink);
-  font-size: 0.75rem;
+  font-size: 0.8125rem;
   line-height: 1.4;
 }
 
 .import-quality-warning strong {
   display: block;
   margin-bottom: 0.3rem;
-  font-size: 0.8rem;
+  font-size: 0.8125rem;
 }
 
 .import-quality-warning p {
@@ -1400,7 +1434,7 @@ button.quality-road-review-action:not(:disabled):hover {
 .quality-source-note {
   margin: 0;
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.8125rem;
   line-height: 1.5;
 }
 
@@ -1445,7 +1479,7 @@ button.quality-road-review-action:not(:disabled):hover {
 .section-help {
   margin: -0.25rem 0 0.7rem;
   color: var(--muted);
-  font-size: 0.78rem;
+  font-size: 0.8125rem;
   line-height: 1.45;
 }
 
@@ -1504,7 +1538,7 @@ button.quality-road-review-action:not(:disabled):hover {
 
 .road-search-results span {
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
 }
 
 .road-selection-tray {
@@ -1526,6 +1560,7 @@ button.quality-road-review-action:not(:disabled):hover {
 }
 
 .road-selection-tray .text-button {
+  min-width: 44px;
   min-height: 44px;
   padding: 0.25rem;
   border: 0;
@@ -1545,7 +1580,7 @@ button.quality-road-review-action:not(:disabled):hover {
   flex-wrap: wrap;
   gap: 0.45rem 0.8rem;
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   font-weight: 800;
 }
 
@@ -1835,7 +1870,7 @@ button.quality-road-review-action:not(:disabled):hover {
 .empty-state {
   margin: 0.75rem 0 0;
   color: var(--muted);
-  font-size: 0.78rem;
+  font-size: 0.8125rem;
   line-height: 1.5;
 }
 
@@ -1857,7 +1892,7 @@ button.quality-road-review-action:not(:disabled):hover {
   min-height: 1rem;
   margin: 0 0 0.45rem;
   color: var(--muted);
-  font-size: 0.76rem;
+  font-size: 0.8125rem;
   line-height: 1.4;
 }
 
@@ -1964,15 +1999,26 @@ button.quality-road-review-action:not(:disabled):hover {
 }
 
 .heatmap-settings-overlay {
-  position: absolute;
-  z-index: 12;
+  position: fixed;
   inset: 0;
   display: grid;
+  width: 100%;
   max-width: none;
+  height: 100%;
+  max-height: none;
+  grid-template-rows: minmax(0, 1fr);
+  margin: 0;
   padding: 1.25rem;
+  border: 0;
+  outline: 0;
+  color: inherit;
   place-items: center;
   background: rgb(16 26 41 / 38%);
   backdrop-filter: blur(2px);
+}
+
+.heatmap-settings-overlay::backdrop {
+  background: transparent;
 }
 
 .heatmap-settings-backdrop {
@@ -2041,7 +2087,7 @@ button.quality-road-review-action:not(:disabled):hover {
 .heatmap-settings-dialog h3 {
   margin: 0;
   color: var(--muted);
-  font-size: 0.7rem;
+  font-size: 0.75rem;
   font-weight: 900;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -2119,26 +2165,34 @@ button.quality-road-review-action:not(:disabled):hover {
   outline-offset: 3px;
 }
 
+/* One shared pair of columns keeps the fields aligned; the unit text wraps before a label does. */
 .heatmap-settings-form {
   display: grid;
+  grid-template-columns: 1fr auto;
   gap: 0.65rem;
   margin-top: 1.1rem;
 }
 
+.heatmap-settings-form > * {
+  grid-column: 1 / -1;
+}
+
 .heatmap-settings-form > label {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: subgrid;
   align-items: center;
   gap: 0.65rem;
   color: var(--muted);
-  font-size: 0.74rem;
+  font-size: 0.75rem;
   font-weight: 800;
+  white-space: nowrap;
 }
 
 .heatmap-settings-form > label > span {
   display: flex;
   align-items: center;
   gap: 0.45rem;
+  white-space: normal;
 }
 
 .heatmap-settings-form input[type="number"] {
@@ -2168,11 +2222,19 @@ button.quality-road-review-action:not(:disabled):hover {
   min-width: 108px;
 }
 
+/* Labels sit above their fields before they would wrap and push the fields out of line. */
+@media (max-width: 400px) {
+  .heatmap-settings-form > label {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.3rem;
+  }
+}
+
 .coverage-range-error {
   min-height: 0.9rem;
   margin: 0;
   color: var(--red);
-  font-size: 0.68rem;
+  font-size: 0.8125rem;
   line-height: 1.35;
 }
 
@@ -2180,7 +2242,7 @@ button.quality-road-review-action:not(:disabled):hover {
 .coverage-field,
 .coverage-detail > p {
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   line-height: 1.45;
 }
 
@@ -2253,7 +2315,7 @@ button.quality-road-review-action:not(:disabled):hover {
   top: calc(22px + var(--coverage-label-row) * 18px);
   left: 0;
   color: var(--ink);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   line-height: 1;
   transform: translateX(-50%);
   white-space: nowrap;
@@ -2298,13 +2360,13 @@ button.quality-road-review-action:not(:disabled):hover {
   right: 0;
   margin: 0;
   color: var(--muted);
-  font-size: 0.62rem;
+  font-size: 0.75rem;
   line-height: 1;
 }
 
 .coverage-distribution-total strong {
   color: var(--ink);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
 }
 
 .coverage-sidebar .sidebar-scroll {
@@ -2339,7 +2401,7 @@ button.quality-road-review-action:not(:disabled):hover {
 .coverage-search-status {
   margin: 0;
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.8125rem;
   line-height: 1.45;
 }
 
@@ -2378,13 +2440,13 @@ button.quality-road-review-action:not(:disabled):hover {
 /* biome-ignore lint/style/noDescendingSpecificity: Coverage results cannot overlap the dormant apartment configuration selector. */
 .coverage-search-results small {
   color: var(--muted);
-  font-size: 0.68rem;
+  font-size: 0.75rem;
   line-height: 1.4;
 }
 
 .coverage-search-results span {
   color: var(--muted);
-  font-size: 0.68rem;
+  font-size: 0.75rem;
   line-height: 1.4;
 }
 
@@ -2411,7 +2473,7 @@ button.quality-road-review-action:not(:disabled):hover {
 .current-work h2 {
   margin-bottom: 0.65rem;
   color: var(--muted);
-  font-size: 0.7rem;
+  font-size: 0.75rem;
   font-weight: 900;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -2448,7 +2510,7 @@ button.quality-road-review-action:not(:disabled):hover {
 .current-work-copy p {
   margin: 0;
   color: var(--muted);
-  font-size: 0.76rem;
+  font-size: 0.8125rem;
   line-height: 1.5;
 }
 
@@ -2490,7 +2552,7 @@ button.quality-road-review-action:not(:disabled):hover {
 
 .coverage-detail-facts dt {
   color: var(--muted);
-  font-size: 0.64rem;
+  font-size: 0.75rem;
   font-weight: 800;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -2499,7 +2561,7 @@ button.quality-road-review-action:not(:disabled):hover {
 .coverage-detail-facts dd {
   margin: 0.2rem 0 0;
   color: var(--ink);
-  font-size: 0.74rem;
+  font-size: 0.8125rem;
   line-height: 1.4;
 }
 
@@ -2510,7 +2572,7 @@ button.quality-road-review-action:not(:disabled):hover {
 .coverage-road-breakdown h3 {
   margin: 0 0 0.55rem;
   color: var(--muted);
-  font-size: 0.68rem;
+  font-size: 0.75rem;
   font-weight: 900;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -2541,7 +2603,7 @@ button.quality-road-review-action:not(:disabled):hover {
   border-radius: 8px;
   background: transparent;
   color: var(--muted);
-  font-size: 0.68rem;
+  font-size: 0.75rem;
   text-align: left;
 }
 
@@ -2561,13 +2623,13 @@ button.coverage-road-row:not(:disabled):hover {
 
 .coverage-road-breakdown strong {
   color: var(--ink);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
 }
 
 /* biome-ignore lint/style/noDescendingSpecificity: Coverage breakdown rows cannot overlap the dormant apartment configuration selector. */
 .coverage-road-breakdown small {
   color: var(--muted);
-  font-size: 0.64rem;
+  font-size: 0.75rem;
 }
 
 .coverage-road-swatch {
@@ -2605,7 +2667,7 @@ button.coverage-road-row:not(:disabled):hover {
   display: grid;
   gap: 0.35rem;
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   font-weight: 800;
 }
 
@@ -2647,7 +2709,7 @@ button.coverage-road-row:not(:disabled):hover {
 
 .packet-results-header > span {
   color: var(--muted);
-  font-size: 0.7rem;
+  font-size: 0.75rem;
 }
 
 .packet-proposal-list {
@@ -2689,7 +2751,9 @@ button.coverage-road-row:not(:disabled):hover {
   color: var(--error-ink);
 }
 
-.packet-proposal-delete:focus-visible {
+.packet-card-button:focus-visible,
+.packet-proposal-delete:focus-visible,
+.tool-view-switcher button:focus-visible {
   outline-offset: -3px;
 }
 
@@ -2726,7 +2790,7 @@ button.coverage-road-row:not(:disabled):hover {
 }
 
 .packet-card-button strong {
-  font-size: 0.75rem;
+  font-size: 0.8125rem;
 }
 
 .packet-card-button span,
@@ -2734,7 +2798,7 @@ button.coverage-road-row:not(:disabled):hover {
 .packet-card-detail strong,
 .packet-warning {
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.8125rem;
   line-height: 1.45;
 }
 
@@ -2785,7 +2849,7 @@ button.coverage-road-row:not(:disabled):hover {
   display: grid;
   gap: 0.35rem;
   color: var(--muted);
-  font-size: 0.62rem;
+  font-size: 0.75rem;
   font-weight: 800;
 }
 
@@ -2805,7 +2869,7 @@ button.coverage-road-row:not(:disabled):hover {
 .packet-confirmation p {
   margin: 0;
   color: var(--muted);
-  font-size: 0.65rem;
+  font-size: 0.8125rem;
   line-height: 1.4;
 }
 
@@ -2818,7 +2882,7 @@ button.coverage-road-row:not(:disabled):hover {
 .reconciliation-review > p {
   margin: 0.45rem 0 0;
   color: var(--muted);
-  font-size: 0.78rem;
+  font-size: 0.8125rem;
   line-height: 1.45;
 }
 
@@ -2883,17 +2947,18 @@ button.coverage-road-row:not(:disabled):hover {
   box-shadow: inset 0 0 0 2px var(--selected);
 }
 
+/* Needs review moves to its own line when the packet code would not fit beside it. */
 .reconciliation-card-heading {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: start;
-  gap: 0.75rem;
+  gap: 0.25rem 0.75rem;
 }
 
 .reconciliation-needs-review {
   padding-top: 0.1rem;
   color: var(--warning-ink);
-  font-size: 0.68rem;
+  font-size: 0.75rem;
   font-weight: 800;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -2903,7 +2968,8 @@ button.coverage-road-row:not(:disabled):hover {
 .reconciliation-focus {
   display: grid;
   gap: 0.18rem;
-  min-height: 0;
+  align-content: center;
+  min-height: 44px;
   padding: 0;
   border: 0;
   background: transparent;
@@ -2926,16 +2992,24 @@ button.coverage-road-row:not(:disabled):hover {
 .reconciliation-correction label,
 .reconciliation-review span {
   color: var(--muted);
-  font-size: 0.78rem;
+  font-size: 0.8125rem;
   line-height: 1.45;
 }
 
 .reconciliation-focus .reconciliation-packet-code {
-  font-size: 0.68rem;
+  font-size: 0.75rem;
+}
+
+.reconciliation-card-heading .reconciliation-focus {
+  flex: 1 1 0;
+}
+
+.reconciliation-card-heading .reconciliation-packet-code {
+  white-space: nowrap;
 }
 
 .reconciliation-disposition {
-  font-size: 0.66rem;
+  font-size: 0.8125rem;
   font-weight: 800;
 }
 
@@ -2962,12 +3036,12 @@ button.coverage-road-row:not(:disabled):hover {
 
 .reconciliation-outcome {
   min-height: 44px;
-  padding: 0.5rem;
+  padding: 0.5rem 0.25rem;
   border: 1px solid var(--line);
   border-radius: 0;
   background: var(--panel);
   color: var(--ink);
-  font-size: 0.74rem;
+  font-size: 0.8125rem;
 }
 
 .reconciliation-outcome + .reconciliation-outcome {
@@ -2987,6 +3061,10 @@ button.coverage-road-row:not(:disabled):hover {
   border-color: #b7ab98;
   background: var(--quiet-hover);
   color: var(--ink);
+}
+
+.reconciliation-outcome:focus-visible {
+  z-index: 3;
 }
 
 .reconciliation-outcome[aria-pressed="true"] {
@@ -3040,7 +3118,7 @@ button.coverage-road-row:not(:disabled):hover {
   border: 0;
   background: transparent;
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   font-weight: 700;
   text-decoration: underline;
   text-decoration-color: #a0a7b1;
@@ -3051,7 +3129,7 @@ button.coverage-road-row:not(:disabled):hover {
 .reconciliation-history-link {
   margin: -0.45rem 0;
   color: var(--muted);
-  font-size: 0.68rem;
+  font-size: 0.75rem;
 }
 
 .reconciliation-history-link:not(:disabled):hover,
@@ -3100,7 +3178,7 @@ button.coverage-road-row:not(:disabled):hover {
 .reconciliation-all-caught-up > p {
   margin: 0;
   color: var(--muted);
-  font-size: 0.78rem;
+  font-size: 0.8125rem;
   line-height: 1.45;
 }
 
@@ -3122,7 +3200,7 @@ button.coverage-road-row:not(:disabled):hover {
   border-color: transparent;
   background: transparent;
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
 }
 
 .reconciliation-history-edit:not(:disabled):hover {
@@ -3159,18 +3237,12 @@ button.coverage-road-row:not(:disabled):hover {
 }
 
 .reconciliation-review strong {
-  font-size: 0.72rem;
-}
-
-.reconciliation-review .reconciliation-review-summary {
-  color: var(--ink);
-  font-size: 0.82rem;
-  line-height: 1.4;
+  font-size: 0.75rem;
 }
 
 .reconciliation-outcome-summary {
   color: var(--ink);
-  font-size: 0.78rem;
+  font-size: 0.8125rem;
 }
 
 .reconciliation-sidebar .sidebar-actions > div:not(.operation-status) {
@@ -3179,6 +3251,19 @@ button.coverage-road-row:not(:disabled):hover {
 
 .reconciliation-sidebar .sidebar-actions > div.reviewing:not(.operation-status) {
   grid-template-columns: 1fr 1.35fr;
+}
+
+.reconciliation-sidebar .sidebar-actions > .operation-status:not(:last-child) {
+  margin-bottom: 0.625rem;
+}
+
+/* Recovery buttons sit below the message so its text keeps the panel width. */
+.reconciliation-sidebar .operation-status {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.reconciliation-sidebar .operation-status-action {
+  grid-column: 2;
 }
 
 .reconciliation-apartment-marker {
@@ -3234,7 +3319,7 @@ button.coverage-road-row:not(:disabled):hover {
 .progress-intro p {
   margin: 0;
   color: var(--muted);
-  font-size: 0.76rem;
+  font-size: 0.8125rem;
   line-height: 1.5;
 }
 
@@ -3248,7 +3333,7 @@ button.coverage-road-row:not(:disabled):hover {
   display: grid;
   gap: 0.35rem;
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   font-weight: 800;
 }
 
@@ -3260,6 +3345,7 @@ button.coverage-road-row:not(:disabled):hover {
 
 /* biome-ignore lint/style/noDescendingSpecificity: Printout labels cannot overlap the dormant apartment configuration selector. */
 .printout-field-label small {
+  font-size: inherit;
   font-weight: 500;
 }
 
@@ -3270,7 +3356,7 @@ button.coverage-road-row:not(:disabled):hover {
 .printout-preview-sheet {
   display: grid;
   min-height: 150px;
-  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.7fr) minmax(0, 0.8fr);
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: end;
   gap: 0.55rem;
   padding: 1rem 0.85rem 0.75rem;
@@ -3283,8 +3369,9 @@ button.coverage-road-row:not(:disabled):hover {
 .printout-preview-sheet > strong,
 .printout-preview-sheet > span {
   color: var(--muted);
-  font-size: 0.55rem;
-  letter-spacing: 0.08em;
+  font-size: 0.6rem;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
 }
 
 .printout-preview-sheet > span {
@@ -3310,15 +3397,29 @@ button.coverage-road-row:not(:disabled):hover {
   display: block;
   margin-top: 0.25rem;
   color: var(--muted);
-  font-size: 0.58rem;
+  font-size: 0.7rem;
   font-style: normal;
 }
 
 .printout-preview-empty {
   margin: 0;
   color: var(--muted);
-  font-size: 0.65rem;
+  font-size: 0.75rem;
   text-align: center;
+}
+
+/* The smallest phones cannot fit a readable message between the marks, so it sits above them. */
+@media (max-width: 360px) {
+  .printout-preview-sheet {
+    grid-template-columns: auto auto;
+    align-content: end;
+    justify-content: space-between;
+  }
+
+  .printout-preview-sheet > blockquote,
+  .printout-preview-sheet > .printout-preview-empty {
+    grid-area: 1 / 1 / auto / -1;
+  }
 }
 
 .outreach-progress-sidebar {
@@ -3363,7 +3464,7 @@ button.coverage-road-row:not(:disabled):hover {
 
 .progress-metrics dt {
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
 }
 
 .progress-metrics dd {
@@ -3412,7 +3513,7 @@ button.progress-playback-toggle svg {
   margin: 0;
   margin-inline-start: 0.5rem;
   color: var(--muted);
-  font-size: 0.7rem;
+  font-size: 0.75rem;
 }
 
 .progress-actions > div:not(.operation-status) {
@@ -3610,7 +3711,7 @@ button.secondary.progress-presentation-exit:is(:hover, :focus-visible) {
   }
 }
 
-.administrator-account-badge {
+.administrator-account-menu .administrator-account-badge {
   display: inline-grid;
   min-width: 1.25rem;
   height: 1.25rem;
@@ -3618,9 +3719,10 @@ button.secondary.progress-presentation-exit:is(:hover, :focus-visible) {
   padding: 0 0.35rem;
   place-items: center;
   border-radius: 999px;
-  background: #d47842;
+  background: #a64e27;
   color: white;
-  font-size: 0.7rem;
+  font-size: 0.75rem;
+  letter-spacing: 0;
 }
 
 .church-onboarding {
@@ -3787,10 +3889,22 @@ button.secondary.progress-presentation-exit:is(:hover, :focus-visible) {
     grid-column: 2;
   }
 
+  .workspace-header:has(.workspace-tools) {
+    height: auto;
+    grid-template-rows: 64px auto;
+    padding-bottom: 10px;
+  }
+
   .workspace-tools {
-    left: 50%;
-    width: min(calc(100% - 2rem), 720px);
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    position: relative;
+    bottom: auto;
+    left: auto;
+    width: min(100%, 720px);
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-self: center;
+    transform: none;
+    box-shadow: 0 0 0 1px var(--line);
   }
 
   .workspace-tools button {
@@ -3814,8 +3928,27 @@ button.secondary.progress-presentation-exit:is(:hover, :focus-visible) {
     overflow: visible;
   }
 
-  .operation-status.global {
-    top: 96px;
+  /* A background status takes its own space above the map, then stays in view while scrolling. */
+  .territory-page:not(.progress-stage) > .territory-workspace:has(> .operation-status.global) {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .territory-page:not(.progress-stage)
+    > .territory-workspace:has(> .operation-status.global)
+    > .map-panel {
+    height: max(460px, 56dvh);
+    flex: 0 0 auto;
+  }
+
+  .territory-page:not(.progress-stage) > .territory-workspace > .operation-status.global {
+    position: sticky;
+    top: 10px;
+    left: auto;
+    order: -1;
+    align-self: center;
+    margin: 10px 1rem;
+    transform: none;
   }
 }
 
@@ -3852,7 +3985,6 @@ button.secondary.progress-presentation-exit:is(:hover, :focus-visible) {
 
   .workspace-tools button {
     padding-inline: 0.35rem;
-    font-size: 0.66rem;
   }
 
   .tool-label-long {
@@ -3864,6 +3996,8 @@ button.secondary.progress-presentation-exit:is(:hover, :focus-visible) {
   }
 
   .administrator-account-trigger {
+    min-width: 44px;
+    justify-content: center;
     padding: 0.25rem;
   }
 
@@ -3879,19 +4013,58 @@ button.secondary.progress-presentation-exit:is(:hover, :focus-visible) {
     grid-template-rows: minmax(420px, 54dvh) auto;
   }
 
+  .territory-page:not(.progress-stage)
+    > .territory-workspace:has(> .operation-status.global)
+    > .map-panel {
+    height: max(420px, 54dvh);
+  }
+
   .map-legend {
-    top: 62px;
-    left: 15px;
+    top: 10px;
     right: auto;
+    left: 10px;
+    flex-direction: row;
+    gap: 0.2rem 0.75rem;
+    padding: 0.45rem 0.6rem;
   }
 
   .coverage-legend {
-    gap: 0.35rem;
+    flex-direction: column;
+    padding-right: 2.9rem;
+  }
+
+  .coverage-legend-settings {
+    top: 0;
+    right: 0;
+  }
+
+  .layers-control {
+    right: 10px;
+    bottom: 44px;
+  }
+
+  .layers-trigger {
+    width: 104px;
+    height: 44px;
+    border-radius: 8px;
+  }
+
+  .layers-thumbnail::after {
+    background: rgb(18 24 20 / 60%);
+  }
+
+  .layers-trigger-label {
+    inset: 0 10px;
+    font-size: 0.8rem;
   }
 
   .map-selection-tools {
-    bottom: 15px;
-    left: 15px;
+    bottom: 44px;
+    left: 10px;
+  }
+
+  .map-panel:has(.workspace-map-stack.satellite) .map-selection-tools {
+    bottom: 96px;
   }
 
   .unsaved-changes-dialog {

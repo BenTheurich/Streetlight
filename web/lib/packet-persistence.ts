@@ -185,7 +185,7 @@ function automaticBatchName(now: Date): string {
 function packetCode(batchId: string, sequence: number, now: Date): string {
   const date = calendarDateInTimeZone(now, workspaceTimeZone()).replaceAll('-', '');
   const token = batchId.replaceAll('-', '').slice(0, 6).toUpperCase();
-  return `TEM-${date}-${token}-${String(sequence + 1).padStart(3, '0')}`;
+  return `SL-${date}-${token}-${String(sequence + 1).padStart(3, '0')}`;
 }
 
 export function finalizePacketBatch(

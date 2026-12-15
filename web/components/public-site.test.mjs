@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { createElement } from 'react';
@@ -37,6 +38,20 @@ test('the release flag controls pages and trial copy while access requests remai
       component === HowItWorksPage ? 1 : 2,
     );
     assert.equal(await page.locator('dialog').count(), 1);
+    const dialogDescription = await page
+      .locator('dialog')
+      .evaluate(
+        (dialog) =>
+          document.getElementById(dialog.getAttribute('aria-describedby'))?.textContent ?? '',
+      );
+    assert.ok(
+      dialogDescription.startsWith(
+        'Tell us a little about your church. We’ll review your request and email you an invitation if approved.',
+      ),
+    );
+    for (const outcome of ['Still here', 'Taken', 'Discarded']) {
+      assert.ok((await page.locator('main').textContent()).includes(outcome), outcome);
+    }
     assert.equal(await page.locator('[data-pilot-open], [data-public-access-open]').count(), 2);
     assert.equal(
       /free trial|credit card|pricing/i.test(await page.locator('body').textContent()),
@@ -60,4 +75,81 @@ test('the release flag controls pages and trial copy while access requests remai
     new Request('http://streetlight.test/api/pilot-requests', { method: 'POST', body: '{}' }),
   );
   assert.equal(response.status, 400);
+});
+
+test('the Home map key fades before a story card reaches it and returns on reverse scroll', async (t) => {
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const read = (file) =>
+    readFileSync(new URL(`../public/landing/${file}`, import.meta.url), 'utf8');
+  await page.setContent(`<!doctype html><html lang="en"><head>
+    <style>${read('spread-the-light-v2.css')}</style></head>
+    <body>${renderToStaticMarkup(createElement(PublicLanding))}</body></html>`);
+  await page.addScriptTag({ content: read('spread-the-light-v2.js') });
+
+  const settleAt = (progress) =>
+    page.evaluate(async (amount) => {
+      const story = document.querySelector('.anchor-story');
+      const key = document.querySelector('.map-key');
+      const map = document.querySelector('.anchor-map');
+      scrollTo({
+        top: story.offsetTop + (story.offsetHeight - innerHeight) * amount,
+        behavior: 'instant',
+      });
+      let previous;
+      for (let stable = 0; stable < 10; ) {
+        await new Promise(requestAnimationFrame);
+        const state = `${key.style.opacity} ${map.style.transform} ${document.querySelector('.anchor-lamp').style.transform}`;
+        stable = state === previous ? stable + 1 : 0;
+        previous = state;
+      }
+      const box = key.getBoundingClientRect();
+      return {
+        key: Number(getComputedStyle(key).opacity),
+        map: Number(getComputedStyle(map).opacity),
+        touching: [...document.querySelectorAll('.anchor-light-copy > div')].some((element) => {
+          const card = element.getBoundingClientRect();
+          return (
+            card.left < box.right &&
+            card.right > box.left &&
+            card.top < box.bottom &&
+            card.bottom > box.top
+          );
+        }),
+      };
+    }, progress);
+
+  for (const [width, height] of [
+    [1440, 900],
+    [820, 900],
+  ]) {
+    await page.setViewportSize({ width, height });
+    const forward = [];
+    const steps = [0.78, 0.82, 0.9, 0.96, 1];
+    for (const progress of steps) forward.push(await settleAt(progress));
+    for (const [index, state] of forward.entries()) {
+      if (state.touching) assert.equal(state.key, 0, `${width}px at ${steps[index]}`);
+    }
+    assert.deepEqual(forward[2], { key: 1, map: 1, touching: false }, `${width}px useful key`);
+    assert.ok(
+      forward.some(({ key }) => key > 0 && key < 1),
+      `${width}px fades gradually`,
+    );
+    assert.equal(forward.at(-1).key, 0);
+    const reverse = [];
+    for (const progress of steps.toReversed()) reverse.push(await settleAt(progress));
+    assert.deepEqual(reverse.toReversed(), forward, `${width}px reverses`);
+  }
+
+  for (const [width, reducedMotion] of [
+    [320, 'no-preference'],
+    [390, 'no-preference'],
+    [1440, 'reduce'],
+  ]) {
+    await page.emulateMedia({ reducedMotion });
+    await page.setViewportSize({ width, height: 844 });
+    assert.equal(await page.locator('.map-key').isVisible(), false);
+    assert.equal(await page.locator('.compact-map-key').isVisible(), true);
+  }
 });

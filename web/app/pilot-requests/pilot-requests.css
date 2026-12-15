@@ -123,7 +123,13 @@
 .pilot-review-context p:last-child {
   margin-bottom: 0;
 }
+.pilot-review-context .pilot-review-contact {
+  margin-block: -11px 5px;
+}
 .pilot-review-contact a {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
   color: var(--ink);
   text-underline-offset: 3px;
 }

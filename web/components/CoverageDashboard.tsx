@@ -1,6 +1,6 @@
 'use client';
 
-import { type CSSProperties, useEffect, useMemo, useState } from 'react';
+import { type CSSProperties, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CoverageWorkspace } from '@/lib/coverage';
 import {
   countEligibleHomesByCoverageClass,
@@ -23,6 +23,26 @@ type CoverageDashboardProps = {
   onOpenReconciliation: () => void;
   onOpenHistory: (packetId: string) => void;
 };
+
+const labelGapPixels = 6;
+
+// Places each label in the first row where its rendered text clears every label already there.
+function measuredLabelRows(labels: Element[]): number[] {
+  const rows: DOMRect[][] = [];
+  return labels.map((label) => {
+    const box = label.getBoundingClientRect();
+    const openRow = rows.findIndex((row) =>
+      row.every(
+        (other) =>
+          box.left >= other.right + labelGapPixels || other.left >= box.right + labelGapPixels,
+      ),
+    );
+    const rowIndex = openRow === -1 ? rows.length : openRow;
+    if (!rows[rowIndex]) rows[rowIndex] = [];
+    rows[rowIndex].push(box);
+    return rowIndex;
+  });
+}
 
 const coverageClasses = ['green', 'yellow', 'orange', 'red'] as const;
 
@@ -72,19 +92,44 @@ export function CoverageDashboard({
     precedingHomes += item.homes;
     return { ...item, positionPercent };
   });
-  const labelRows = stackCoverageLabelRows([
+  // Used until the rendered labels can be measured.
+  const estimatedLabelRows = stackCoverageLabelRows([
     ...positionedDistributionItems.map(({ positionPercent }) => ({
       positionPercent,
-      gapPercent: 12,
+      gapPercent: 18,
     })),
-    { positionPercent: 100, gapPercent: 25 },
+    { positionPercent: 100, gapPercent: 40 },
   ]);
+  const chartRef = useRef<HTMLDivElement>(null);
+  const [measuredRows, setMeasuredRows] = useState<number[]>([]);
+  const labelRows =
+    measuredRows.length === estimatedLabelRows.length ? measuredRows : estimatedLabelRows;
   const distributionMarkers = positionedDistributionItems.map((item, index) => ({
     ...item,
     labelRow: labelRows[index],
   }));
   const totalLabelRow = labelRows.at(-1) ?? 0;
   const maxLabelRow = Math.max(...labelRows, 0);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: New counts replace the labels to measure.
+  useLayoutEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const labels = [
+      ...chart.querySelectorAll(
+        '.coverage-distribution-marker strong, .coverage-distribution-total',
+      ),
+    ];
+    const measure = () => {
+      if (!chart.offsetWidth) return;
+      const rows = measuredLabelRows(labels);
+      setMeasuredRows((current) => (current.join() === rows.join() ? current : rows));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    for (const element of [chart, ...labels]) observer.observe(element);
+    return () => observer.disconnect();
+  }, [distribution]);
 
   useEffect(() => {
     if (selected) setQuery(selected.streetName);
@@ -94,9 +139,10 @@ export function CoverageDashboard({
     <aside className="territory-sidebar coverage-sidebar" hidden={!active}>
       <div className="sidebar-scroll">
         <section aria-labelledby="coverage-distribution-heading" className="coverage-distribution">
-          <h2 id="coverage-distribution-heading">Current estimated progress</h2>
+          <h2 id="coverage-distribution-heading">Estimated homes by last outreach</h2>
           <div
             className="coverage-distribution-chart"
+            ref={chartRef}
             style={{ '--coverage-max-label-row': maxLabelRow } as CSSProperties}
           >
             <div
@@ -122,7 +168,14 @@ export function CoverageDashboard({
                     }
                     style={{ '--coverage-label-row': item.labelRow } as CSSProperties}
                   >
-                    <strong>{item.homes.toLocaleString()}</strong>
+                    <strong>
+                      <span
+                        aria-hidden="true"
+                        className={`coverage-road-swatch ${item.coverageClass}`}
+                        style={{ display: 'inline-block', marginRight: '0.3em' }}
+                      />
+                      {item.homes.toLocaleString()}
+                    </strong>
                   </span>
                 </span>
               ))}
@@ -131,7 +184,8 @@ export function CoverageDashboard({
               className="coverage-distribution-total"
               style={{ '--coverage-label-row': totalLabelRow } as CSSProperties}
             >
-              <strong>{totalHomes.toLocaleString()}</strong> total
+              <strong>{totalHomes.toLocaleString()}</strong> {totalHomes === 1 ? 'home' : 'homes'}{' '}
+              total
             </p>
           </div>
         </section>

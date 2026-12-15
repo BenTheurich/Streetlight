@@ -6,6 +6,8 @@ const lampLit = story.querySelector('.lamp-lit');
 const aura = story.querySelector('.anchor-aura');
 const daylight = story.querySelector('.anchor-daylight');
 const map = story.querySelector('.anchor-map');
+const mapKey = story.querySelector('.map-key');
+const mapCards = [...story.querySelectorAll('.anchor-light-copy > div')];
 const packet = story.querySelector('.anchor-paper');
 const overviewHeading = document.querySelector('[data-reveal="overview-heading"]');
 const proofComposition = document.querySelector('.proof-composition');
@@ -108,6 +110,19 @@ function updateStep(progress) {
   });
 }
 
+// The key stays until a story card comes within 144px, and is gone before they touch.
+function mapKeyVisibility() {
+  const key = mapKey.getBoundingClientRect();
+  return Math.min(
+    ...mapCards.map((element) => {
+      const card = element.getBoundingClientRect();
+      if (card.left >= key.right || card.right <= key.left) return 1;
+      const gap = Math.max(card.top - key.bottom, key.top - card.bottom);
+      return clamp((gap - 24) / 120);
+    }),
+  );
+}
+
 function measureStory() {
   const enabled = dynamicStoryEnabled();
   if (enabled) {
@@ -128,6 +143,7 @@ function render(progress) {
   const settles = easeOut(clamp((progress - 0.53) / 0.32));
   const mapAppears = easeOut(clamp((progress - 0.59) / 0.14));
   const packetAppears = easeOut(clamp((progress - 0.81) / 0.14));
+  const keyVisibility = mapKeyVisibility();
 
   story.classList.toggle('is-daylight', sunrise > 0.42);
   story.classList.toggle('has-light-copy', sunrise > 0.08);
@@ -141,6 +157,7 @@ function render(progress) {
   daylight.style.transform = `translate(-50%, -50%) scale(${(sunrise * 7.2).toFixed(3)})`;
   map.style.opacity = mapAppears.toFixed(3);
   map.style.transform = `scale(${mix(0.95, 1, mapAppears).toFixed(3)}) translateY(${mix(34, 0, mapAppears).toFixed(1)}px)`;
+  mapKey.style.opacity = keyVisibility.toFixed(3);
   packet.style.opacity = packetAppears.toFixed(3);
   packet.style.transform = `translate3d(0, ${mix(125, 0, packetAppears).toFixed(1)}%, 0) rotate(${mix(-6, -2, packetAppears).toFixed(2)}deg)`;
 }

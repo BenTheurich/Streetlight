@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { chromium } from 'playwright';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createRegionSetupWorkflow } from '../lib/region-setup-workflow.ts';
+import { browserModules } from '../test/browser-modules.mjs';
 import { TerritoryEditor } from './TerritoryEditor.tsx';
 
 const workspace = {
@@ -181,4 +183,113 @@ test('Region Setup dates an earlier failed import and lists stored data warnings
 
   const without = renderEditor({ ...view, lastImport: null }, workflow);
   assert.doesNotMatch(without, /last street import/);
+});
+
+test('Select roads is offered only where a mouse or trackpad can drag', async (t) => {
+  const script = browserModules(
+    ['react', 'react-dom/client', '@/components/TerritoryEditor', '@/lib/region-setup-workflow'],
+    {
+      './OpenTerritoryMap':
+        'exports.OpenTerritoryMap = (props) => { window.armed = props.boxSelectionArmed; return null; };',
+    },
+  );
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+
+  async function open(options, hybrid = false) {
+    const context = await browser.newContext(options);
+    t.after(() => context.close());
+    const page = await context.newPage();
+    await page.setContent('<div id="overlay"></div><div id="root"></div>');
+    if (hybrid) {
+      // Emulation cannot pair touch with a mouse, so report a touchscreen laptop and allow unplugging.
+      await page.evaluate(() => {
+        const list = new EventTarget();
+        list.matches = false;
+        window.unplugMouse = () => {
+          list.matches = true;
+          list.dispatchEvent(new Event('change'));
+        };
+        const matchMedia = window.matchMedia.bind(window);
+        window.matchMedia = (query) =>
+          query === 'not all and (any-pointer: fine)'
+            ? list
+            : query === '(pointer: coarse)'
+              ? { ...list, matches: true }
+              : matchMedia(query);
+      });
+    }
+    await page.addScriptTag({ content: script });
+    await page.evaluate((workspace) => {
+      const { createElement, useState, useSyncExternalStore } = window.fixtureRequire('react');
+      const { TerritoryEditor } = window.fixtureRequire('@/components/TerritoryEditor');
+      const workflow = window
+        .fixtureRequire('@/lib/region-setup-workflow')
+        .createRegionSetupWorkflow({
+          initialSetup: false,
+          onAccepted: async () => {},
+          onLeaveReady() {},
+          transport: {
+            loadTerritory: async () => Response.json(workspace),
+            observeImport: async () => Response.json({ job: null, workspace: null }),
+          },
+        });
+      workflow.start();
+      function App() {
+        const view = useSyncExternalStore(workflow.subscribe, workflow.getSnapshot);
+        const [active, setActive] = useState(true);
+        window.setActive = setActive;
+        return view.kind === 'ready'
+          ? createElement(TerritoryEditor, {
+              active,
+              mapVisible: true,
+              lifecycle: null,
+              overlayRoot: document.querySelector('#overlay'),
+              mapsApiKey: '',
+              onReturnToSetup() {},
+              onStay() {},
+              onViewChange() {},
+              pendingLeave: false,
+              view,
+              workflow,
+            })
+          : null;
+      }
+      window
+        .fixtureRequire('react-dom/client')
+        .createRoot(document.querySelector('#root'))
+        .render(createElement(App));
+    }, workspace);
+    await page.getByText('Road segments', { exact: true }).waitFor();
+    return page;
+  }
+
+  const phone = await open({ hasTouch: true, isMobile: true });
+  await phone.getByText(/tap a road on the map/).waitFor();
+  assert.equal(await phone.getByRole('button', { name: 'Select roads' }).count(), 0);
+  assert.equal(await phone.getByRole('searchbox', { name: 'Find road segments' }).count(), 1);
+
+  for (const hybrid of [false, true]) {
+    const page = await open({}, hybrid);
+    const tool = page.getByRole('button', { name: 'Select roads' });
+    await page.getByText(/Shift-drag selects road segments/).waitFor();
+    await tool.click();
+    await page.waitForFunction(() => window.armed);
+
+    // Leaving Region disarms the tool instead of waiting for a drag on return.
+    await page.evaluate(() => window.setActive(false));
+    await page.waitForFunction(() => !window.armed);
+    await page.evaluate(() => window.setActive(true));
+    await tool.waitFor();
+    assert.equal(await tool.getAttribute('aria-pressed'), 'false');
+
+    if (hybrid) {
+      await tool.click();
+      await page.waitForFunction(() => window.armed);
+      await page.evaluate(() => window.unplugMouse());
+      await tool.waitFor({ state: 'detached' });
+      await page.waitForFunction(() => !window.armed);
+      await page.getByText(/tap a road on the map/).waitFor();
+    }
+  }
 });

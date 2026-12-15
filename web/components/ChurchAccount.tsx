@@ -40,8 +40,9 @@ export function ChurchAccount({
   const removeTrigger = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    if (removing) cancelRemoval.current?.focus();
-  }, [removing]);
+    // Runs again after a failed removal, when the disabled buttons have dropped focus.
+    if (removing && !busy) cancelRemoval.current?.focus();
+  }, [removing, busy]);
 
   useEffect(() => {
     if (message && !busy) inviteInput.current?.focus();
@@ -74,6 +75,7 @@ export function ChurchAccount({
     setBusy(true);
     setError('');
     setMessage('');
+    if (action.action !== 'remove') setRemoving(null);
     try {
       const response = await fetch('/api/account/administrators', {
         method: 'PATCH',
@@ -101,6 +103,11 @@ export function ChurchAccount({
     }
   }
 
+  function cancelRemove() {
+    setRemoving(null);
+    removeTrigger.current?.focus();
+  }
+
   const disabled = busy || !!rosterError || !roster;
 
   return (
@@ -110,18 +117,21 @@ export function ChurchAccount({
       email={administratorEmail}
       pendingPilotRequests={pendingPilotRequests}
     >
-      <section aria-labelledby="account-access-heading" className="account-access-section">
-        <h2 id="account-access-heading">Access</h2>
-        <div className="account-access">
-          <h3>{accessLabels[account.accessKind]}</h3>
-          {account.accessKind === 'founding' && (
-            <p>Streetlight is provided to your church at no cost. No payment is required.</p>
-          )}
-          {account.accessKind === 'sponsored' && (
-            <p>Your church has full access to Streetlight at no cost.</p>
-          )}
-        </div>
-      </section>
+      {account.accessKind === 'standard' ? (
+        <p className="account-standard-access">{accessLabels.standard}</p>
+      ) : (
+        <section aria-labelledby="account-access-heading" className="account-access-section">
+          <h2 id="account-access-heading">Access</h2>
+          <div className="account-access">
+            <h3>{accessLabels[account.accessKind]}</h3>
+            <p>
+              {account.accessKind === 'founding'
+                ? 'Streetlight is provided to your church at no cost. No payment is required.'
+                : 'Your church has full access to Streetlight at no cost.'}
+            </p>
+          </div>
+        </section>
+      )}
 
       <section
         aria-labelledby="account-administrators-heading"
@@ -209,6 +219,11 @@ export function ChurchAccount({
                     <fieldset
                       aria-label="Confirm administrator removal"
                       className="account-remove-confirmation"
+                      onKeyDown={(event) => {
+                        if (event.key !== 'Escape' || busy) return;
+                        event.preventDefault();
+                        cancelRemove();
+                      }}
                     >
                       <p>
                         Remove <strong>{administrator.email}</strong> from {account.churchName}?{' '}
@@ -226,10 +241,7 @@ export function ChurchAccount({
                         <button
                           className="secondary"
                           disabled={busy}
-                          onClick={() => {
-                            setRemoving(null);
-                            removeTrigger.current?.focus();
-                          }}
+                          onClick={cancelRemove}
                           ref={cancelRemoval}
                           type="button"
                         >

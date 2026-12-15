@@ -146,10 +146,10 @@ export default function WhyStreetlightPage() {
             <Image
               sizes="(max-width: 900px) calc(100vw - 48px), min(48vw, 600px)"
               alt="A Streetlight packet proposal ready for an administrator to review"
-              height={1000}
+              height={900}
               loading="lazy"
-              src="/landing/packet-proposal-review.jpg"
-              width={1600}
+              src="/landing/packet-proposal-review-v2.webp"
+              width={1440}
             />
           </figure>
           <div className="memory-comparison">

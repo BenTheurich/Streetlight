@@ -1,9 +1,12 @@
 // Flip to true, then rebuild and deploy, to open the full public website.
 export const PUBLIC_RELEASE_ENABLED = false;
 
+const ACCESS_INVITATION =
+  'Tell us a little about your church. We’ll review your request and email you an invitation if approved.';
+
 export const PUBLIC_ACCESS_DESCRIPTION = PUBLIC_RELEASE_ENABLED
-  ? 'Tell us a little about your church. If Streetlight is a fit, you can begin with a 90-day full-product free trial. No credit card required.'
-  : 'Tell us a little about your church.';
+  ? `${ACCESS_INVITATION} You can then begin with a 90-day full-product free trial. No credit card required.`
+  : ACCESS_INVITATION;
 
 export const PUBLIC_NAVIGATION = [
   { href: '/', label: 'Home', id: 'home' },

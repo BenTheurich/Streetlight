@@ -72,7 +72,7 @@ test('administrator menus retain workspace sizing on Account and Access requests
     await page.getByRole('button', { name: `Administrator menu for ${email}` }).click();
     await page.mouse.move(0, 899);
     measurements.push(
-      await page.getByRole('menu').evaluate((menu) => {
+      await page.getByRole('navigation', { name: 'Administrator account' }).evaluate((menu) => {
         const measure = (element) => {
           const style = getComputedStyle(element);
           return {
@@ -86,6 +86,7 @@ test('administrator menus retain workspace sizing on Account and Access requests
       }),
     );
   }
+  assert.equal(measurements[0].rows.length, 4);
   assert.deepEqual(measurements[1], measurements[0]);
   assert.deepEqual(measurements[2], measurements[0]);
 });
@@ -98,6 +99,18 @@ const publicLandingStyles = readFileSync(
   new URL('../public/landing/spread-the-light-v2.css', import.meta.url),
   'utf8',
 );
+
+// public-site.test.mjs checks the current stage; this file renders the retained release copy.
+async function assertReleaseRequestDescription(page) {
+  assert.equal(
+    await page
+      .locator('dialog')
+      .evaluate(
+        (dialog) => document.getElementById(dialog.getAttribute('aria-describedby'))?.textContent,
+      ),
+    'Tell us a little about your church. We’ll review your request and email you an invitation if approved. You can then begin with a 90-day full-product free trial. No credit card required.',
+  );
+}
 
 async function scrollElementToViewportRatio(page, selector, ratio) {
   const top = await page
@@ -295,7 +308,7 @@ test('the two lower landing-page sequences scrub backward and forward without CS
   assert.ok(Math.abs(projectorReverse - projectorForward) < 2);
 });
 
-test('the administrator account renders an operable identity menu with pilot and sign-out links', async (t) => {
+test('the administrator account renders an operable identity menu with ordinary links', async (t) => {
   const page = await render(
     createElement(AdministratorAccount, {
       email: 'admin@example.com',
@@ -304,21 +317,27 @@ test('the administrator account renders an operable identity menu with pilot and
   );
   t.after(() => page.close());
 
-  await page.getByRole('button', { name: /admin@example\.com/ }).click();
-  assert.equal(
-    await page
-      .locator('#administrator-account-menu')
-      .evaluate((menu) => menu.matches(':popover-open')),
-    true,
-  );
-  assert.equal(
-    await page.getByRole('menuitem', { name: /Pilot requests/ }).getAttribute('href'),
-    '/pilot-requests',
-  );
-  assert.equal(
-    await page.getByRole('menuitem', { name: 'Sign out' }).getAttribute('href'),
-    '/logout',
-  );
+  const trigger = page.getByRole('button', { name: 'Administrator menu for admin@example.com' });
+  const menu = page.getByRole('navigation', { name: 'Administrator account' });
+  assert.equal(await menu.isVisible(), false);
+  await trigger.click();
+  assert.equal(await menu.evaluate((element) => element.matches(':popover-open')), true);
+  // Menu roles promise arrow-key behavior that this list of ordinary links does not have.
+  assert.equal(await trigger.getAttribute('aria-haspopup'), null);
+  assert.equal(await page.locator('[role="menu"], [role="menuitem"]').count(), 0);
+  assert.equal(await menu.getByRole('link').count(), 4);
+  for (const [name, href] of [
+    ['Account', '/account'],
+    ['Access requests 2', '/pilot-requests'],
+    ['Church accounts', '/church-accounts'],
+    ['Sign out', '/logout'],
+  ]) {
+    assert.equal(
+      await menu.getByRole('link', { name, exact: true }).getAttribute('href'),
+      href,
+      name,
+    );
+  }
 });
 
 test('onboarding renders address search, a named time-zone choice, and sign out', async (t) => {
@@ -551,6 +570,7 @@ test('the public landing renders shared navigation, access language, and the com
   for (const name of ['churchName', 'contactName', 'email', 'location', 'outreachProcess']) {
     assert.equal(await page.locator(`[name="${name}"]`).count(), 1);
   }
+  await assertReleaseRequestDescription(page);
   const honeypot = page.locator('input[name="website"]');
   assert.equal(await honeypot.getAttribute('tabindex'), '-1');
   assert.equal(await honeypot.locator('xpath=..').getAttribute('aria-hidden'), 'true');
@@ -630,6 +650,7 @@ test('all three public pages render shared navigation and the approved product p
         .evaluate((element) => element.hasAttribute('data-public-access-open')),
       true,
     );
+    await assertReleaseRequestDescription(page);
   }
 
   const pricing = await render(createElement(PricingPage));

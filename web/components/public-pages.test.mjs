@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import '../test/public-release.mjs';
 
 const { default: HowItWorksPage } = await import('../app/how-it-works/page.tsx');
+const { PublicLanding } = await import('./PublicLanding.tsx');
 const { default: PricingPage } = await import('../app/pricing/page.tsx');
 const { default: WhyStreetlightPage } = await import('../app/why-streetlight/page.tsx');
 
@@ -17,6 +18,18 @@ const styles = [
 ]
   .map((file) => readFileSync(file, 'utf8'))
   .join('\n');
+
+// Landing CSS gives reduced-motion users 0.01ms transitions, and a busy browser can paint their
+// first frame. Reading animations flushes styles; repeat because inherited values start more.
+const settle = (page) =>
+  page.evaluate(async () => {
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    for (;;) {
+      const pending = document.getAnimations();
+      if (pending.length === 0) return;
+      await Promise.allSettled(pending.map((animation) => animation.finished));
+    }
+  });
 
 test('public pages keep their content visible at phone, tablet, and desktop widths', async (t) => {
   const browser = await chromium.launch({ headless: true });
@@ -49,9 +62,7 @@ test('public pages keep their content visible at phone, tablet, and desktop widt
     }
     for (const width of [320, 820, 1024, 1440]) {
       await page.setViewportSize({ width, height: 900 });
-      await page.evaluate(
-        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
-      );
+      await settle(page);
       const heading = page.locator('main h2').last();
       await heading.evaluate((element) =>
         element.scrollIntoView({ block: 'start', behavior: 'instant' }),
@@ -76,6 +87,107 @@ test('public pages keep their content visible at phone, tablet, and desktop widt
         const box = await link.boundingBox();
         assert.ok(box.height >= 44, `${await link.textContent()} is too short at ${width}px`);
       }
+    }
+  }
+});
+
+test('public links have 44px targets and each drawer has a strong focus ring', async (t) => {
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ reducedMotion: 'reduce' });
+  const read = (file) =>
+    readFileSync(new URL(`../public/landing/${file}`, import.meta.url), 'utf8');
+  const chrome = read('public-site-chrome.css');
+  for (const [component, css, dialog] of [
+    [PublicLanding, read('spread-the-light-v2.css') + chrome, '#pilot-dialog'],
+    [HowItWorksPage, styles + read('public-access.css'), '#public-access-dialog'],
+  ]) {
+    await page.setContent(`<!doctype html><html lang="en"><head><style>${css}</style></head>
+      <body>${renderToStaticMarkup(createElement(component))}</body></html>`);
+    for (const width of [320, 820, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await settle(page);
+      const links = await page.locator('header a, footer a').evaluateAll((elements) =>
+        elements.map((element) => {
+          const { width, height, left, right } = element.getBoundingClientRect();
+          return { name: element.textContent, width, height, left, right };
+        }),
+      );
+      for (const link of links) {
+        assert.ok(link.width >= 44 && link.height >= 44, `${width}px ${JSON.stringify(link)}`);
+        assert.ok(link.left >= 0 && link.right <= width, `${width}px ${JSON.stringify(link)}`);
+      }
+    }
+    await page.locator(dialog).evaluate((element) => element.showModal());
+    const focused = [];
+    for (let tab = 0; tab < 7; tab += 1) {
+      await page.keyboard.press('Tab');
+      await settle(page);
+      focused.push(
+        await page.evaluate(() => {
+          const style = getComputedStyle(document.activeElement);
+          return [
+            document.activeElement.tagName,
+            style.outlineStyle,
+            style.outlineWidth,
+            style.outlineColor,
+          ];
+        }),
+      );
+    }
+    for (const tag of ['INPUT', 'TEXTAREA', 'BUTTON']) {
+      const matches = focused.filter(([name]) => name === tag);
+      assert.ok(matches.length > 0, `${dialog} reaches ${tag}`);
+      for (const [, ...outline] of matches) {
+        assert.deepEqual(outline, ['solid', '3px', 'rgb(39, 103, 233)']);
+      }
+    }
+  }
+});
+
+test('workflow and compact illustrations load at their declared dimensions', async (t) => {
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ reducedMotion: 'reduce' });
+  for (const [component, scope, expected] of [
+    [
+      PublicLanding,
+      '.compact-sequence',
+      ['/landing/packet-map-mobile.webp', '/landing/packet-page-v3.webp'],
+    ],
+    [
+      HowItWorksPage,
+      '.workflow-sequence',
+      [
+        '/landing/coverage-map-circle.webp',
+        '/landing/packet-proposal-review-v2.webp',
+        '/landing/packet-page-v3.webp',
+        '/landing/reconciliation-review.webp',
+      ],
+    ],
+    [WhyStreetlightPage, '.why-boundaries-proof', ['/landing/packet-proposal-review-v2.webp']],
+  ]) {
+    await page.setContent(renderToStaticMarkup(createElement(component)));
+    const images = await page.locator(`${scope} img`).evaluateAll((elements) =>
+      elements.map((element) => ({
+        src: element.getAttribute('src'),
+        width: element.width,
+        height: element.height,
+      })),
+    );
+    assert.deepEqual(
+      images.map(({ src }) => src),
+      expected,
+    );
+    for (const { src, ...declared } of images) {
+      const bytes = readFileSync(new URL(`../public${src}`, import.meta.url)).toString('base64');
+      const actual = await page.evaluate(async (data) => {
+        const image = new Image();
+        image.src = `data:image/webp;base64,${data}`;
+        await image.decode();
+        return { width: image.naturalWidth, height: image.naturalHeight };
+      }, bytes);
+      assert.deepEqual(actual, declared, src);
     }
   }
 });

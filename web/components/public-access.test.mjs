@@ -16,6 +16,18 @@ const styles = [
   .join('\n');
 const script = readFileSync(new URL('../public/landing/public-access.js', import.meta.url), 'utf8');
 
+// Landing CSS gives reduced-motion users 0.01ms transitions, and a busy browser can paint their
+// first frame. Reading animations flushes styles; repeat because inherited values start more.
+const settle = (page) =>
+  page.evaluate(async () => {
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    for (;;) {
+      const pending = document.getAnimations();
+      if (pending.length === 0) return;
+      await Promise.allSettled(pending.map((animation) => animation.finished));
+    }
+  });
+
 test('Home preserves access drafts and recovers from network and non-JSON errors', async (t) => {
   const browser = await chromium.launch({ headless: true });
   t.after(() => browser.close());
@@ -67,6 +79,7 @@ test('Home preserves access drafts and recovers from network and non-JSON errors
   for (const [label, value] of Object.entries(fields)) {
     await dialog.getByLabel(label, { exact: true }).fill(value);
   }
+  await settle(page);
   const bounds = await dialog.boundingBox();
   await page.mouse.click(bounds.x + 10, bounds.height - 10);
   assert.equal(await dialog.evaluate((el) => el.open), true, 'inside padding is not the backdrop');
@@ -259,5 +272,66 @@ test('access requests stay on the current page with native modal controls and re
       );
       await page.close();
     });
+  }
+});
+
+test('scrolled request forms keep every label and field clear of Close', async (t) => {
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ reducedMotion: 'reduce' });
+  const landingStyles = readFileSync(
+    new URL('../public/landing/spread-the-light-v2.css', import.meta.url),
+    'utf8',
+  );
+  for (const [name, component, css, prefix] of [
+    ['Home', PublicLanding, landingStyles, 'drawer'],
+    ['How it works', PublicAccessDrawer, styles, 'public-access'],
+  ]) {
+    await page.setContent(`<!doctype html><html lang="en"><head><style>${css}</style></head><body>
+      <div class="public-page">${renderToStaticMarkup(createElement(component))}</div></body></html>`);
+    const dialog = page.locator('dialog');
+    await dialog.evaluate((element) => element.showModal());
+    for (const [width, height] of [
+      [320, 568],
+      [390, 600],
+      [1440, 500],
+    ]) {
+      await page.setViewportSize({ width, height });
+      await settle(page);
+      const result = await dialog.evaluate(async (element, classPrefix) => {
+        const body = element.querySelector(`.${classPrefix}-body`);
+        const close = element.querySelector(`.${classPrefix}-close`);
+        const closeBox = close.getBoundingClientRect();
+        const covered = [];
+        const range = body.scrollHeight - body.clientHeight;
+        for (let top = 0; top <= range; top += 8) {
+          body.scrollTop = top;
+          const hit = document.elementFromPoint(
+            closeBox.left + closeBox.width / 2,
+            closeBox.top + closeBox.height / 2,
+          );
+          // The body clips its content, so nothing inside it can reach above this edge.
+          if (hit !== close || body.getBoundingClientRect().top < closeBox.bottom + 5) {
+            covered.push(top);
+          }
+        }
+        return { covered, range, overflow: getComputedStyle(body).overflowY };
+      }, prefix);
+      const context = `${name} at ${width}x${height}`;
+      assert.ok(result.range > 0, `${context} scrolls`);
+      assert.equal(result.overflow, 'auto');
+      assert.deepEqual(result.covered, [], context);
+      await dialog.locator(`.${prefix}-submit`).click({ trial: true });
+
+      await dialog.locator(`.${prefix}-submit`).focus();
+      for (let tab = 0; tab < 5; tab += 1) await page.keyboard.press('Shift+Tab');
+      const labelGap = await dialog.evaluate((element, classPrefix) => {
+        const body = element.querySelector(`.${classPrefix}-body`);
+        const label = document.activeElement.labels[0];
+        return label.getBoundingClientRect().top - body.getBoundingClientRect().top;
+      }, prefix);
+      assert.ok(labelGap >= 0, `${context} keeps the focused label visible`);
+    }
+    await dialog.locator(`.${prefix}-close`).click({ trial: true });
   }
 });

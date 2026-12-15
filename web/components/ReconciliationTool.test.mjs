@@ -154,9 +154,22 @@ test('review warns before a discard, and a conflict reloads the current packets'
   await group(1).getByRole('button', { name: 'Discarded' }).click();
   await page.getByRole('button', { name: 'Review reconciliation' }).click();
   await page.getByText('Discarding cannot be undone.').waitFor();
+  assert.deepEqual(await page.locator('.reconciliation-review dl > div').allInnerTexts(), [
+    'Recorded as completed\n0',
+    'Remaining active\n1',
+    'Permanently discarded\n1',
+  ]);
   await page.getByText(/If you confirm after midnight/).waitFor();
 
-  await page.getByRole('button', { name: 'Confirm reconciliation' }).click();
+  assert.equal(await page.getByRole('button', { name: 'Confirm reconciliation' }).count(), 0);
+  const confirm = page.getByRole('button', { name: 'Confirm and discard 1 packet' });
+  const warning = page.locator('#reconciliation-discard-warning');
+  assert.equal(
+    await warning.innerText(),
+    'Discarding cannot be undone. 1 packet will be permanently discarded.',
+  );
+  assert.equal(await confirm.getAttribute('aria-describedby'), 'reconciliation-discard-warning');
+  await confirm.click();
   await page.getByRole('button', { name: 'Reload packets' }).waitFor();
   await page.evaluate(
     (value) => {
@@ -171,6 +184,45 @@ test('review warns before a discard, and a conflict reloads the current packets'
     await group(2).getByRole('button', { name: 'Still here' }).getAttribute('aria-pressed'),
     'true',
   );
+});
+
+test('review brings its outcomes into view after a long packet list', async (t) => {
+  const packets = Array.from({ length: 12 }, (_, index) => packet(String(index + 1)));
+  const page = await mount(t, workspace(packets));
+  await page.getByRole('button', { name: 'All taken' }).click();
+  await page.evaluate(() => window.scrollTo(0, 0));
+  // Click through the DOM so Playwright does not scroll the page itself.
+  await page
+    .getByRole('button', { name: 'Review reconciliation' })
+    .evaluate((button) => button.click());
+  const outcomes = page.locator('.reconciliation-review dl');
+  await outcomes.waitFor();
+  const { top, bottom } = await outcomes.evaluate((element) => {
+    const { top, bottom } = element.getBoundingClientRect();
+    return { top, bottom };
+  });
+  assert.ok(top >= 0 && bottom <= 900, `outcomes at ${top}–${bottom}`);
+});
+
+test('packet lists lead with the count, mark apartments, and show discarded history', async (t) => {
+  const initial = workspace([
+    packet('1'),
+    { ...packet('2'), kind: 'apartment' },
+    packet('3', 'cancelled'),
+  ]);
+  for (const batch of [initial.batch, initial.batches[0]]) {
+    batch.name = 'Winter Saturday outreach with a much longer name';
+  }
+  const page = await mount(t, initial);
+  const picker = page.locator('#reconciliation-batch option');
+  await picker.waitFor({ state: 'attached' });
+  assert.match(await picker.innerText(), /^2 active · Aug 20, 2026 · Winter Saturday outreach/);
+  await page.getByText('12 estimated tracts', { exact: true }).waitFor();
+  await page.getByText('12 estimated tracts · Apartment', { exact: true }).waitFor();
+
+  await page.getByRole('button', { name: 'View history' }).click();
+  await page.getByText('Discarded', { exact: true }).waitFor();
+  assert.match(await picker.innerText(), /^1 record · Aug 20, 2026/);
 });
 
 test('an expired session offers sign-in without losing choices', async (t) => {
@@ -249,4 +301,137 @@ test('undo reports success after its packet leaves history', async (t) => {
   await page.getByRole('button', { name: 'Back to reconciliation' }).click();
   await page.getByText('1 Example Road').waitFor();
   assert.equal(await page.getByText('Packet completion was undone.').count(), 1);
+});
+
+const focusedText = (page) => page.evaluate(() => document.activeElement.textContent.trim());
+
+test('entering review focuses its heading and Back returns focus to Review', async (t) => {
+  const packets = Array.from({ length: 12 }, (_, index) => packet(String(index + 1)));
+  const page = await mount(t, workspace(packets));
+  await page.getByRole('button', { name: 'All taken' }).click();
+  const review = page.getByRole('button', { name: 'Review reconciliation' });
+  for (const _round of [1, 2]) {
+    await review.focus();
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.activeElement.tagName === 'H2');
+    assert.equal(await focusedText(page), 'Review reconciliation');
+    // A second Enter must not confirm the permanent change.
+    await page.keyboard.press('Enter');
+    assert.equal(await page.getByText('Reconciliation was not saved').count(), 0);
+    await page.keyboard.press('Tab');
+    assert.equal(await focusedText(page), 'Back');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.activeElement.tagName === 'BUTTON');
+    assert.equal(await focusedText(page), 'Review reconciliation');
+    assert.equal(await page.locator('.reconciliation-review').count(), 0);
+  }
+});
+
+test('a review that opens or closes around a hidden tab leaves focus where it is', async (t) => {
+  const packets = Array.from({ length: 12 }, (_, index) => packet(String(index + 1)));
+  const page = await mount(t, workspace(packets));
+  await page.getByRole('button', { name: 'All taken' }).click();
+  await page.evaluate(() => {
+    const other = document.createElement('button');
+    other.id = 'other-tab';
+    other.textContent = 'Other tab';
+    other.style.position = 'fixed';
+    document.body.append(other);
+    const load = window.fetch;
+    window.fetch = (...request) =>
+      new Promise((resolve) => {
+        window.finishCheck = () => resolve(load(...request));
+      });
+  });
+  await page
+    .getByRole('button', { name: 'Review reconciliation' })
+    .evaluate((button) => button.click());
+  await page.waitForFunction(() => window.finishCheck);
+  await page.evaluate(() => {
+    document.querySelector('#other-tab').focus();
+    window.show(false);
+    window.finishCheck();
+    window.finishCheck = null;
+  });
+  await page.locator('.reconciliation-review').waitFor({ state: 'attached' });
+
+  // Returning starts another check, so Review is disabled when Back is pressed.
+  await page.evaluate(() => window.show(true));
+  await page.waitForFunction(() => window.finishCheck);
+  assert.equal(await focusedText(page), 'Other tab');
+  const top = await page
+    .locator('.reconciliation-review')
+    .evaluate((element) => element.getBoundingClientRect().top);
+  assert.ok(top >= 0 && top < 900, `review at ${top}`);
+
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
+  assert.equal(
+    await page.getByRole('button', { name: 'Checking packets…' }).getAttribute('disabled'),
+    '',
+  );
+  await page.evaluate(() => window.finishCheck());
+  await page.waitForFunction(() => document.activeElement.tagName === 'BUTTON');
+  assert.equal(await focusedText(page), 'Review reconciliation');
+});
+
+test('an unconfirmed save predicts nothing until the packets are reloaded', async (t) => {
+  const page = await mount(t, workspace([packet('1'), packet('2')]));
+  const group = (id) => page.getByRole('group', { name: `Outcome for ${id} Example Road` });
+  await group(1).getByRole('button', { name: 'Discarded' }).click();
+  await group(2).getByRole('button', { name: 'Taken' }).click();
+  await page.getByRole('button', { name: 'Review reconciliation' }).click();
+  const confirm = page.getByRole('button', { name: 'Confirm and discard 1 packet' });
+  await confirm.waitFor();
+  await page.evaluate(() => {
+    const load = window.fetch;
+    window.fetch = async (url, init) => {
+      if (init?.method) throw new TypeError('Connection lost');
+      return load(url, init);
+    };
+  });
+  await confirm.click();
+  await page.getByText('Could not confirm reconciliation').waitFor();
+
+  assert.equal(await page.getByText('Discarding cannot be undone.').count(), 0);
+  assert.equal(await page.getByRole('button', { name: /discard 1 packet/ }).count(), 0);
+  assert.equal(await page.getByText(/If you confirm after midnight/).count(), 0);
+  assert.deepEqual(await page.locator('.reconciliation-review dl > div').allInnerTexts(), [
+    'Chosen as taken\n1',
+    'Chosen as still here\n0',
+    'Chosen as discarded\n1',
+  ]);
+  const neutral = page.getByRole('button', { name: 'Confirm reconciliation' });
+  assert.equal(await neutral.isDisabled(), true);
+  assert.equal(await neutral.getAttribute('class'), 'secondary');
+  assert.equal(await neutral.getAttribute('aria-describedby'), null);
+
+  // Nothing was saved, so both choices survive and can be reviewed again.
+  await page.getByRole('button', { name: 'Reload packets' }).click();
+  await page.getByText('Packet records reloaded').waitFor();
+  for (const [id, name] of [
+    [1, 'Discarded'],
+    [2, 'Taken'],
+  ]) {
+    assert.equal(
+      await group(id).getByRole('button', { name }).getAttribute('aria-pressed'),
+      'true',
+    );
+  }
+  await page.getByRole('button', { name: 'Review reconciliation' }).click();
+  await confirm.waitFor();
+  await page.getByText('Discarding cannot be undone.').waitFor();
+});
+
+test('a rejected save that can be retried still warns before discarding', async (t) => {
+  const page = await mount(t, workspace([packet('1')]));
+  await page.getByRole('button', { name: 'Discarded', exact: true }).click();
+  await page.getByRole('button', { name: 'Review reconciliation' }).click();
+  await page.evaluate(() => {
+    window.save = { body: { error: 'Choices were rejected' }, status: 422 };
+  });
+  await page.getByRole('button', { name: 'Confirm and discard 1 packet' }).click();
+  const retry = page.getByRole('button', { name: 'Try again and discard 1 packet' });
+  await retry.waitFor();
+  assert.equal(await retry.isEnabled(), true);
+  await page.getByText('Discarding cannot be undone.').waitFor();
 });
