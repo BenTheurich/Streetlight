@@ -35,6 +35,11 @@ export class TerritoryIdentityConflictError extends Error {
 const SAME_ROAD = 0.25;
 /** How far a road may be redrawn under its own source ID before the replacement is unclear. */
 const REDRAWN_ROAD = 5;
+/**
+ * How far a section proven to be the same street may lie from its saved line. Approved on
+ * December 19, 2026, after a public release moved a junction 11.5 meters.
+ */
+const SAME_STREET_REDRAWN = 25;
 /** Crossing, touching, or forking lines share less than this, beyond the tolerance itself. */
 const MINIMUM_RUN = 3;
 const NEGLIGIBLE_GAP = 1;
@@ -281,6 +286,28 @@ function homeLookup(segments: Iterable<TerritorySegmentVersion>) {
   };
 }
 
+/**
+ * True when a refreshed section is the saved one with its line redrawn: the same ID on the same
+ * source road with exactly the same homes. An ID alone can move to another piece when a road is
+ * split differently, and a section without listed homes has nothing to show that it stayed.
+ */
+function sameStreet(saved: TerritorySegmentVersion, refreshed: TerritorySegmentVersion): boolean {
+  if (saved.sourceSegmentId !== refreshed.sourceSegmentId) return false;
+  if (saved.estimatedHomes !== refreshed.estimatedHomes) return false;
+  const homes = ({ addresses }: TerritorySegmentVersion) =>
+    addresses
+      .map(({ number, street, postcode, position }) =>
+        JSON.stringify([number, street, postcode, position]),
+      )
+      .sort();
+  const [first, second] = [homes(saved), homes(refreshed)];
+  return (
+    first.length > 0 &&
+    first.length === second.length &&
+    first.every((address, index) => address === second[index])
+  );
+}
+
 /** True when two sections with one street name end at the same point. */
 function sharesNamedEnd(
   first: TerritorySegmentVersion,
@@ -457,9 +484,20 @@ export function mergeTerritoryImport(input: TerritoryIdentityMergeInput): {
   // section without homes cannot be assigned, so it can stay whole; any other one stops the refresh.
   const nearKept = nearbyIndex([...separate, ...kept], shape);
   const replacedSources = new Set([...replaced].map(({ sourceSegmentId }) => sourceSegmentId));
+  const keptById = new Map([...kept].map((segment) => [segment.id, segment]));
   for (const segment of dropped) {
     const tolerance = replacedSources.has(segment.sourceSegmentId) ? REDRAWN_ROAD : SAME_ROAD;
     if (fullyCovered(shape(segment), nearKept(shape(segment)).map(shape), tolerance)) continue;
+    // A kept section proven to be this same street stands for all of it while the refreshed line
+    // stays close. Farther out the source may have added road, which must not be lost.
+    const saved = keptById.get(segment.id);
+    if (
+      saved &&
+      sameStreet(saved, segment) &&
+      fullyCovered(shape(segment), [shape(saved)], SAME_STREET_REDRAWN)
+    ) {
+      continue;
+    }
     if (segment.activationKind !== 'hidden' || segment.estimatedHomes > 0) {
       throw new TerritoryIdentityConflictError(
         'A refreshed street joins saved outreach to a new stretch of road',
