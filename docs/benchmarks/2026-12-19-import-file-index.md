@@ -67,12 +67,14 @@ were computed by different serializers and were not compared with each other.
 
 - One region, one release, and one day. Upstream response times varied: the two unchanged laptop
   runs differ by 54 seconds, and the two host file-index runs by 33 seconds.
-- Only one unchanged run was made on the host, and this change itself has not run there.
+- Only one unchanged run was made on the host. After deployment at `85debcd`, this change ran there
+  once in a disposable container from the deployed image: 120 seconds for the same region, with
+  21,145 street sections and no fallback warning. Its payload was not hashed.
 - The output is identical only while Overture's index lists every file with a correct bounding box.
   That held for this region. No run compared a region at the edge of a file's box.
 - The fallback to whole datasets is covered by unit tests with a stand-in connection. It has not
   been triggered against the live source.
-- No import ran from the application through save with the new importer, and nothing is deployed.
+- No import has run from the application through save with the new importer.
 - Running the four dataset queries at once took 68 and 65 seconds in two further laptop runs, about
   15 seconds less than the wrapper alone. It was left out because it is expected to raise peak
   memory, which was not measured for that variant.

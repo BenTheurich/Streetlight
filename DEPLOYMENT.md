@@ -20,12 +20,12 @@ private tunnel origin, the root and `www` portfolio DNS records, and other servi
 
 ## Recorded host state
 
-Before the next deployment, the host checkout is `main` at `696e295` with one intentional local
-change: the `cloudflared` image digest in `compose.yaml`.
+Before the next deployment, the host checkout is `main` at `85debcd`, deployed on December 19, 2026,
+with one intentional local change: the `cloudflared` image digest in `compose.yaml`.
 
 | Source | `cloudflare/cloudflared` digest |
 |---|---|
-| Committed at `696e295` | `sha256:51c9cefcb4569df44e1ad403ab1d3d8065aa8e84339bcfc6aee75502e1140339` |
+| Committed at `85debcd` | `sha256:51c9cefcb4569df44e1ad403ab1d3d8065aa8e84339bcfc6aee75502e1140339` |
 | Host override | `sha256:c6c7ae1d5dfdcb094ad344ed68ccffc26635c9c6be80965664c33baf064b0515` |
 
 Preserve the override. Do not stash, reset, or commit it on the host. Update this section after each
@@ -156,9 +156,11 @@ hit the 10-minute ceiling.
 
 Release selection stops itself after 3 minutes. The ceiling also covers DuckDB's extension download,
 which has no limit of its own. A real import repeats this work in a new container and must finish
-everything within 15 minutes. The September pilot import took 653 seconds, which leaves about 4 minutes
-of that limit. If this check takes longer than that, investigate the cause and rerun it before replacing
-`web`, because real imports may time out.
+everything within 15 minutes. On December 19, 2026, a four-mile pilot import from the deployed image
+took 120 seconds on this host, and the source check took 15 seconds. Without the file index the same
+import took 1,090 seconds, over the limit; see the
+[measurements](docs/benchmarks/2026-12-19-import-file-index.md). If this check takes several minutes,
+investigate the cause and rerun it before replacing `web`, because real imports may time out.
 
 ### 5. Take the approved snapshot
 
