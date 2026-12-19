@@ -279,6 +279,12 @@ disabled at the product boundary documented in
     needed to avoid a gap or a duplicate street. Every other street uses the refreshed data.
   - A section tied to saved outreach stays on the map if the source no longer contains it.
   - Activations and exclusions never spread to other sections of the same road.
+  - Ben approved one proof of identity on December 19, 2026. A refreshed section is the same street
+    as a kept saved section when it has the same section ID, the same source road ID, the same home
+    estimate, and exactly the same listed homes. Streetlight then keeps the saved shape and does not
+    stop the refresh because the source moved or lengthened that section's line, such as at a moved
+    junction. The other refresh checks still apply, and a section without listed homes has no such
+    proof.
   - If Streetlight cannot tell whether a redrawn street replaces one tied to saved outreach, that
     refresh fails and the saved region stays unchanged. Streetlight never guesses from similarity.
 - Drawing roads, changing road geometry, deactivating an active segment, and correcting home

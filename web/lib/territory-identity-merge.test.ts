@@ -391,6 +391,42 @@ test('a refreshed street that continues past a saved road is never silently cut 
   assert.deepEqual(result.segments, current);
 });
 
+test('a redrawn section with the same ID, source road, and homes keeps its saved shape', () => {
+  // The last 36 meters lead to a junction that the source moved about 12 meters sideways, or
+  // pushed about 12 meters farther along the road.
+  const B = at(0.97);
+  const sideways: Position = [D[0] - 0.00013, D[1]];
+  const beyond = at(1.01);
+  const homes = withHomes(home('10', at(0.2)), home('12', at(0.9)));
+  const saved = section('s', 0, [A, B, D], homes);
+  const refresh = (imported: TerritorySegmentVersion[]) =>
+    merge([saved], imported, { protect: [saved.id] });
+  const [other, elsewhere] = [{ street: 'Other Road' }, { postcode: '92592' }];
+  for (const end of [sideways, beyond]) {
+    const reordered = { ...homes, addresses: [...homes.addresses].reverse() };
+    assert.deepEqual(refresh([section('s', 0, [A, B, end], reordered)]).segments, [saved]);
+    // Anything less than all three leaves the replacement unclear, as before.
+    for (const changed of [
+      section('s', 1, [A, B, end], homes),
+      section('other', 0, [A, B, end], { ...homes, id: saved.id }),
+      section('s', 0, [A, B, end], withHomes(home('10', at(0.2)))),
+      section('s', 0, [A, B, end], withHomes(home('10', at(0.2)), home('14', at(0.9)))),
+      section('s', 0, [A, B, end], withHomes(home('10', at(0.2)), home('12', at(0.91)))),
+      section('s', 0, [A, B, end], withHomes(home('10', at(0.2)), home('12', at(0.9), other))),
+      section('s', 0, [A, B, end], withHomes(home('10', at(0.2)), home('12', at(0.9), elsewhere))),
+      section('s', 0, [A, B, end], { ...homes, estimatedHomes: 3 }),
+    ]) {
+      assert.throws(() => refresh([changed]), TerritoryIdentityConflictError);
+    }
+  }
+  // Without listed homes nothing shows that the ID still names the same piece of road.
+  const bare = section('s', 0, [A, B, D]);
+  assert.throws(
+    () => merge([bare], [section('s', 0, [A, B, sideways])], { protect: [bare.id] }),
+    TerritoryIdentityConflictError,
+  );
+});
+
 test('a split point that moved two meters keeps the neighbor that closes the gap', () => {
   const current = [section('s', 0, [A, at(0.5)]), section('s', 1, [at(0.5), D])];
   // The straight road A-D is about 1,210 meters long.
