@@ -283,8 +283,9 @@ disabled at the product boundary documented in
     as a kept saved section when it has the same section ID, the same source road ID, the same home
     estimate, and exactly the same listed homes. Streetlight then keeps the saved shape and does not
     stop the refresh because the source moved or lengthened that section's line, such as at a moved
-    junction. The other refresh checks still apply, and a section without listed homes has no such
-    proof.
+    junction, as long as the refreshed line stays within 25 meters of the saved one. Beyond that
+    the source may have added road, and the refresh fails. The other refresh checks still apply,
+    and a section without listed homes has no such proof.
   - If Streetlight cannot tell whether a redrawn street replaces one tied to saved outreach, that
     refresh fails and the saved region stays unchanged. Streetlight never guesses from similarity.
 - Drawing roads, changing road geometry, deactivating an active segment, and correcting home

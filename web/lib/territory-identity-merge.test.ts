@@ -393,7 +393,7 @@ test('a refreshed street that continues past a saved road is never silently cut 
 
 test('a redrawn section with the same ID, source road, and homes keeps its saved shape', () => {
   // The last 36 meters lead to a junction that the source moved about 12 meters sideways, or
-  // pushed about 12 meters farther along the road.
+  // pushed about 12 meters farther along the road. The far ends below are 46 and 60 meters away.
   const B = at(0.97);
   const sideways: Position = [D[0] - 0.00013, D[1]];
   const beyond = at(1.01);
@@ -418,6 +418,13 @@ test('a redrawn section with the same ID, source road, and homes keeps its saved
     ]) {
       assert.throws(() => refresh([changed]), TerritoryIdentityConflictError);
     }
+  }
+  // More than 25 meters from the saved line may be new road, so the refresh stops as before.
+  for (const end of [[D[0] - 0.0005, D[1]] as Position, at(1.05)]) {
+    assert.throws(
+      () => refresh([section('s', 0, [A, B, end], homes)]),
+      TerritoryIdentityConflictError,
+    );
   }
   // Without listed homes nothing shows that the ID still names the same piece of road.
   const bare = section('s', 0, [A, B, D]);
