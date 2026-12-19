@@ -80,6 +80,16 @@ SEGMENT_DATASET = "theme=transportation/type=segment/*"
 ADDRESS_DATASET = "theme=addresses/type=address/*"
 BUILDING_DATASET = "theme=buildings/type=building/*"
 LAND_USE_DATASET = "theme=base/type=land_use/*"
+# The release file index names each data file by its public HTTPS URL.
+OVERTURE_INDEX_HREF_URL = (
+    "https://overturemaps-us-west-2.s3.us-west-2.amazonaws.com/release"
+)
+INDEX_COLLECTIONS = {
+    SEGMENT_DATASET: "segment",
+    ADDRESS_DATASET: "address",
+    BUILDING_DATASET: "building",
+    LAND_USE_DATASET: "land_use",
+}
 _TEXT = {"VARCHAR"}
 _NUMBER = {"DOUBLE", "FLOAT", "BIGINT", "INTEGER", "SMALLINT"}
 _COMMON_TYPES = {
@@ -2164,19 +2174,86 @@ def _dataset_path(release, dataset):
     return f"{OVERTURE_DATA_URL}/{release}/{dataset}"
 
 
-def query_bbox(connection, path, west, south, east, north, limit=None):
-    limit_clause = f"LIMIT {limit:d}" if limit is not None else ""
-    bbox_filter = """
+_BBOX_FILTER = """
         bbox.xmin <= ? AND bbox.xmax >= ?
         AND bbox.ymin <= ? AND bbox.ymax >= ?
     """
+
+
+def _read_parquet(path):
+    """Read a dataset glob or a list of data files selected from the file index."""
+    if isinstance(path, str):
+        return f"read_parquet('{path}', hive_partitioning = true)"
+    files = ", ".join(f"'{file}'" for file in path)
+    return f"read_parquet([{files}], hive_partitioning = true)"
+
+
+def _indexed_files(connection, release, west, south, east, north):
+    """Return each dataset's data files that may intersect the box, from the file index.
+
+    The index only narrows which files DuckDB opens. A dataset is left out, and so
+    falls back to its whole-dataset glob, whenever the index cannot be trusted for it.
+    """
+    collections = ", ".join(f"'{name}'" for name in INDEX_COLLECTIONS.values())
+    try:
+        rows = connection.execute(
+            f"""
+            SELECT collection, assets.aws.href
+            FROM read_parquet('{OVERTURE_STAC_URL}/{release}/collections.parquet')
+            WHERE collection IN ({collections})
+              -- A file with a missing index bbox might intersect, so keep it.
+              AND coalesce({_BBOX_FILTER}, true)
+            """,
+            [east, west, north, south],
+        ).fetchall()
+    except Exception:
+        rows = []
+    files = {}
+    for dataset, collection in INDEX_COLLECTIONS.items():
+        directory = dataset.removesuffix("*")
+        prefix = f"{OVERTURE_INDEX_HREF_URL}/{release}/{directory}"
+        hrefs = [href for name, href in rows if name == collection]
+        names = [
+            href.removeprefix(prefix)
+            for href in hrefs
+            if isinstance(href, str) and href.startswith(prefix)
+        ]
+        # No intersecting file is not proof the area is empty, so it also falls back.
+        if not hrefs or len(names) != len(hrefs) or not all(
+            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.parquet", name)
+            for name in names
+        ):
+            continue
+        # Sorted like the glob, so rows arrive in the same order as a full scan.
+        files[dataset] = sorted(
+            {f"{OVERTURE_DATA_URL}/{release}/{directory}{name}" for name in names}
+        )
+    fallback = [
+        collection
+        for dataset, collection in INDEX_COLLECTIONS.items()
+        if dataset not in files
+    ]
+    if fallback:
+        print(
+            f"WARNING: Overture file index unusable for {', '.join(fallback)}; "
+            "reading whole datasets",
+            file=sys.stderr,
+            flush=True,
+        )
+    return files
+
+
+def query_bbox(connection, path, west, south, east, north, limit=None):
+    limit_clause = f"LIMIT {limit:d}" if limit is not None else ""
     parameters = [east, west, north, south]
-    if "theme=transportation/type=segment/" in path:
+    # An index-selected file list holds paths from a single dataset directory.
+    dataset = path if isinstance(path, str) else path[0]
+    if "theme=transportation/type=segment/" in dataset:
         rows = connection.execute(
             f"""
             SELECT id, names, class, connectors, ST_AsGeoJSON(geometry)
-            FROM read_parquet('{path}', hive_partitioning = true)
-            WHERE subtype = 'road' AND {bbox_filter}
+            FROM {_read_parquet(path)}
+            WHERE subtype = 'road' AND {_BBOX_FILTER}
             {limit_clause}
             """,
             parameters,
@@ -2200,12 +2277,12 @@ def query_bbox(connection, path, west, south, east, north, limit=None):
             for source_id, names, road_class, connectors, geometry in rows
         ]
 
-    if "theme=buildings/type=building/" in path:
+    if "theme=buildings/type=building/" in dataset:
         rows = connection.execute(
             f"""
             SELECT id, subtype, class, height, num_floors, ST_AsGeoJSON(geometry)
-            FROM read_parquet('{path}', hive_partitioning = true)
-            WHERE {bbox_filter}
+            FROM {_read_parquet(path)}
+            WHERE {_BBOX_FILTER}
             {limit_clause}
             """,
             parameters,
@@ -2228,8 +2305,8 @@ def query_bbox(connection, path, west, south, east, north, limit=None):
         f"""
         SELECT id, number, street, postal_city, postcode, unit, address_levels,
           ST_AsGeoJSON(geometry)
-        FROM read_parquet('{path}', hive_partitioning = true)
-        WHERE street IS NOT NULL AND {bbox_filter}
+        FROM {_read_parquet(path)}
+        WHERE street IS NOT NULL AND {_BBOX_FILTER}
         {limit_clause}
         """,
         parameters,
@@ -2292,12 +2369,15 @@ def download_features(
     release: str,
     *,
     connection=None,
+    files=None,
 ):
+    """Query each dataset's indexed files from `files`, or its whole-dataset glob."""
+    files = files or {}
     west, south, east, north = enclosing_bbox(longitude, latitude, radius_miles)
     with _overture_connection(connection) as connection:
         segments = query_bbox(
             connection,
-            _dataset_path(release, SEGMENT_DATASET),
+            files.get(SEGMENT_DATASET) or _dataset_path(release, SEGMENT_DATASET),
             west,
             south,
             east,
@@ -2305,7 +2385,7 @@ def download_features(
         )
         addresses = query_bbox(
             connection,
-            _dataset_path(release, ADDRESS_DATASET),
+            files.get(ADDRESS_DATASET) or _dataset_path(release, ADDRESS_DATASET),
             west,
             south,
             east,
@@ -2314,7 +2394,7 @@ def download_features(
         _report_stage("downloading_buildings")
         buildings = query_bbox(
             connection,
-            _dataset_path(release, BUILDING_DATASET),
+            files.get(BUILDING_DATASET) or _dataset_path(release, BUILDING_DATASET),
             west,
             south,
             east,
@@ -2328,7 +2408,7 @@ def query_apartment_areas(connection, path, west, south, east, north, limit=None
     rows = connection.execute(
         f"""
         SELECT id, names, source_tags, ST_AsGeoJSON(geometry)
-        FROM read_parquet('{path}', hive_partitioning = true)
+        FROM {_read_parquet(path)}
         WHERE class = 'residential'
           AND lower(CAST(source_tags AS VARCHAR)) LIKE '%apartments%'
           AND bbox.xmin <= ? AND bbox.xmax >= ?
@@ -2356,11 +2436,13 @@ def download_apartment_areas(
     release: str,
     *,
     connection=None,
+    files=None,
 ):
     with _overture_connection(connection) as connection:
         return query_apartment_areas(
             connection,
-            _dataset_path(release, LAND_USE_DATASET),
+            (files or {}).get(LAND_USE_DATASET)
+            or _dataset_path(release, LAND_USE_DATASET),
             *enclosing_bbox(longitude, latitude, radius_miles),
         )
 
@@ -2369,11 +2451,24 @@ def download_overture_features(
     longitude: float, latitude: float, radius_miles: float, release: str
 ):
     with _overture_connection() as connection:
+        files = _indexed_files(
+            connection, release, *enclosing_bbox(longitude, latitude, radius_miles)
+        )
         features = download_features(
-            longitude, latitude, radius_miles, release, connection=connection
+            longitude,
+            latitude,
+            radius_miles,
+            release,
+            connection=connection,
+            files=files,
         )
         apartment_areas = download_apartment_areas(
-            longitude, latitude, radius_miles, release, connection=connection
+            longitude,
+            latitude,
+            radius_miles,
+            release,
+            connection=connection,
+            files=files,
         )
         return (*features, apartment_areas)
 

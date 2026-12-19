@@ -55,6 +55,16 @@ If a release is missing or incompatible, the importer warns and tries the next o
 timeout, or provider error stops the import instead, so a brief outage cannot choose older
 geography. This check proves that the data can be read. It does not measure geographic quality.
 
+After choosing a release, an import reads that release's file index,
+`<release>/collections.parquet` on `stac.overturemaps.org`, and opens only the data files whose
+bounding box touches the region. The index only narrows which files are opened, so the imported data
+is unchanged as long as Overture's index is accurate. A dataset is read in full, as before, when the
+index cannot be read, lists no file for that dataset in the region, or names a file outside the
+release's own public data directory. The importer then logs
+`WARNING: Overture file index unusable for ...` and continues. That import is slower, and the
+15-minute limit still applies. See the
+[December 19 measurements](docs/benchmarks/2026-12-19-import-file-index.md).
+
 Overture keeps public data for
 [at most 60 days](https://docs.overturemaps.org/release-calendar/#data-retention-policy), normally
 two monthly releases. An image built from commit `696e295` still requests only `2026-10-21.0`, so
