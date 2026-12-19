@@ -2367,7 +2367,9 @@ class ImportBoundaryTest(TestCase):
 
                 connection.execute.side_effect = execute
                 connect = Mock(return_value=connection)
-                with patch.dict(sys.modules, {"duckdb": Mock(connect=connect)}):
+                with patch.dict(
+                    sys.modules, {"duckdb": Mock(connect=connect)}
+                ), redirect_stderr(StringIO()):
                     if failure:
                         with self.assertRaisesRegex(RuntimeError, "download failed"):
                             importer_module.download_overture_features(
@@ -2380,9 +2382,148 @@ class ImportBoundaryTest(TestCase):
                         self.assertEqual(result, ([], [], [], []))
                         sql = [call.args[0] for call in connection.execute.call_args_list]
                         self.assertEqual(sum("INSTALL" in item for item in sql), 1)
-                        self.assertEqual(sum("read_parquet" in item for item in sql), 4)
+                        # The file index read plus one query per dataset.
+                        self.assertEqual(sum("read_parquet" in item for item in sql), 5)
                 connect.assert_called_once_with()
                 connection.close.assert_called_once_with()
+
+    def indexed_download(self, index_rows):
+        """Run the production download against a fake connection and return its SQL."""
+        calls = []
+
+        def execute(sql, parameters=None):
+            calls.append(sql)
+            if isinstance(index_rows, Exception) and "collections.parquet" in sql:
+                raise index_rows
+            rows = index_rows if "collections.parquet" in sql else []
+            return Mock(fetchall=lambda: rows)
+
+        connection = Mock(execute=Mock(side_effect=execute))
+        stderr = StringIO()
+        with patch.dict(
+            sys.modules, {"duckdb": Mock(connect=Mock(return_value=connection))}
+        ), redirect_stderr(stderr):
+            result = importer_module.download_overture_features(
+                -117.1, 33.5, 1, TEST_RELEASE
+            )
+        self.assertEqual(result, ([], [], [], []))
+        reads = [sql for sql in calls if "read_parquet" in sql]
+        self.assertEqual(len(reads), 5)
+        self.assertIn(
+            f"https://stac.overturemaps.org/{TEST_RELEASE}/collections.parquet",
+            reads[0],
+        )
+        data_sql = {
+            dataset: next(sql for sql in calls if dataset.removesuffix("*") in sql)
+            for dataset in importer_module.INDEX_COLLECTIONS
+        }
+        warnings = "".join(
+            line
+            for line in stderr.getvalue().splitlines(keepends=True)
+            if line.startswith("WARNING:")
+        )
+        return data_sql, warnings
+
+    def index_rows(self, **overrides):
+        public = "https://overturemaps-us-west-2.s3.us-west-2.amazonaws.com/release"
+        rows = {
+            dataset: [
+                (
+                    collection,
+                    f"{public}/{TEST_RELEASE}/{dataset.removesuffix('*')}"
+                    f"part-0000{number}-abc-c000.zstd.parquet",
+                )
+                for number in (2, 1)
+            ]
+            for dataset, collection in importer_module.INDEX_COLLECTIONS.items()
+        }
+        rows.update(overrides)
+        return [row for dataset_rows in rows.values() for row in dataset_rows]
+
+    def test_download_reads_only_index_selected_files(self):
+        data_sql, stderr = self.indexed_download(self.index_rows())
+
+        for dataset in importer_module.INDEX_COLLECTIONS:
+            directory = f"s3://overturemaps-us-west-2/release/{TEST_RELEASE}/" + (
+                dataset.removesuffix("*")
+            )
+            self.assertIn(
+                f"read_parquet(['{directory}part-00001-abc-c000.zstd.parquet', "
+                f"'{directory}part-00002-abc-c000.zstd.parquet'], "
+                "hive_partitioning = true)",
+                data_sql[dataset],
+            )
+            self.assertNotIn("/*", data_sql[dataset])
+        self.assertEqual(stderr, "")
+
+    def test_download_falls_back_to_the_glob_for_untrusted_or_missing_index_entries(self):
+        public = "https://overturemaps-us-west-2.s3.us-west-2.amazonaws.com/release"
+        building = importer_module.BUILDING_DATASET.removesuffix("*")
+        file = "part-00001-abc-c000.zstd.parquet"
+        untrusted = {
+            "another host": f"https://example.com/release/{TEST_RELEASE}/{building}{file}",
+            "another release": f"{public}/2026-11-18.0/{building}{file}",
+            "another dataset": f"{public}/{TEST_RELEASE}/theme=base/type=land_use/{file}",
+            "unsafe characters": f"{public}/{TEST_RELEASE}/{building}x'); DROP--.parquet",
+            "nested path": f"{public}/{TEST_RELEASE}/{building}../{file}",
+            "missing": None,
+            "not text": [file],
+        }
+        for case, href in untrusted.items():
+            with self.subTest(case=case):
+                rows = self.index_rows(
+                    **{importer_module.BUILDING_DATASET: [("building", href)]}
+                )
+                data_sql, stderr = self.indexed_download(rows)
+                self.assertIn(
+                    f"read_parquet('s3://overturemaps-us-west-2/release/{TEST_RELEASE}/"
+                    f"{importer_module.BUILDING_DATASET}', hive_partitioning = true)",
+                    data_sql[importer_module.BUILDING_DATASET],
+                )
+                self.assertIn("read_parquet([", data_sql[importer_module.SEGMENT_DATASET])
+                self.assertEqual(
+                    stderr,
+                    "WARNING: Overture file index unusable for building; "
+                    "reading whole datasets\n",
+                )
+
+        with self.subTest(case="one untrusted file among trusted ones"):
+            rows = self.index_rows(
+                **{
+                    importer_module.BUILDING_DATASET: [
+                        ("building", f"{public}/{TEST_RELEASE}/{building}{file}"),
+                        ("building", untrusted["another host"]),
+                    ]
+                }
+            )
+            data_sql, stderr = self.indexed_download(rows)
+            self.assertIn(
+                f"{importer_module.BUILDING_DATASET}', hive_partitioning = true)",
+                data_sql[importer_module.BUILDING_DATASET],
+            )
+            self.assertIn("unusable for building;", stderr)
+
+        with self.subTest(case="no intersecting land-use file"):
+            data_sql, stderr = self.indexed_download(
+                self.index_rows(**{importer_module.LAND_USE_DATASET: []})
+            )
+            self.assertIn(
+                f"{importer_module.LAND_USE_DATASET}', hive_partitioning = true)",
+                data_sql[importer_module.LAND_USE_DATASET],
+            )
+            self.assertIn("read_parquet([", data_sql[importer_module.ADDRESS_DATASET])
+            self.assertIn("unusable for land_use;", stderr)
+
+    def test_download_falls_back_to_globs_when_the_index_cannot_be_read(self):
+        data_sql, stderr = self.indexed_download(RuntimeError("HTTP 503 from provider"))
+
+        for dataset, sql in data_sql.items():
+            self.assertIn(f"{dataset}', hive_partitioning = true)", sql)
+        self.assertEqual(
+            stderr,
+            "WARNING: Overture file index unusable for segment, address, building, "
+            "land_use; reading whole datasets\n",
+        )
 
     def test_cli_overlaps_fema_with_overture_and_waits_before_matching(self):
         fema_started = Event()
